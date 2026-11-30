@@ -20,7 +20,8 @@
 
 # MAGIC %pip install -r bundles/requirements.txt
 # MAGIC %pip install ./artifacts/monailabel-0.8.6-py3-none-any.whl --no-deps
-# MAGIC %pip install monai==1.6.2 pytorch-ignite torch --no-deps
+# MAGIC %pip install torch==2.10.0 torchvision==0.25.0
+# MAGIC %pip install monai==1.6.2 pytorch-ignite --no-deps
 # MAGIC %pip install databricks-sdk==0.170 --upgrade
 
 # COMMAND ----------

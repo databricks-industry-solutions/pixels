@@ -120,7 +120,7 @@ class HighDicomSegWriter(ImageWriter):
                 - ``"manufacturer_model_name"`` *(str, optional)*: model name.
                   Defaults to ``"MONAI Label"``.
                 - ``"software_versions"`` *(str, optional)*: software version.
-                  Defaults to ``"0.8.5"``.
+                  Defaults to ``"0.8.6"``.
                 - ``"affine"`` *(optional)*: affine matrix from MONAI (used to
                   reconstruct spatial info if the array needs resampling to
                   match the source DICOM geometry).
@@ -169,7 +169,7 @@ class HighDicomSegWriter(ImageWriter):
         )
         manufacturer = self._metadata.get("manufacturer", "MONAI")
         manufacturer_model_name = self._metadata.get("manufacturer_model_name", "MONAI Label")
-        software_versions = self._metadata.get("software_versions", "0.8.5")
+        software_versions = self._metadata.get("software_versions", "0.8.6")
 
         # ---- source DICOM files in correct spatial order ----------------
         reader = sitk.ImageSeriesReader()

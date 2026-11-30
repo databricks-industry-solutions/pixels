@@ -2,10 +2,6 @@
 # /// script
 # [tool.databricks.environment]
 # environment_version = "6"
-# dependencies = [
-#   "../models/monai/artifacts/monailabel-0.8.6-py3-none-any.whl",
-#   "databricks-sdk",
-# ]
 # ///
 # MAGIC %md
 # MAGIC # Introduction
@@ -19,10 +15,6 @@
 # MAGIC # Integration with OHIF Viewer:
 # MAGIC
 # MAGIC MONAILabel can be integrated with the OHIF Viewer to provide a seamless annotation experience. The OHIF Viewer is a web-based medical image viewer that allows users to view, annotate, and analyze medical images. By integrating MONAILabel with the OHIF Viewer, users can leverage the advanced annotation capabilities of MONAILabel directly within the viewer interface. This integration enables efficient and accurate annotation of medical images, enhancing the overall workflow for medical image analysis and research.
-
-# COMMAND ----------
-
-# MAGIC %pip install uv -q
 
 # COMMAND ----------
 
