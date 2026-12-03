@@ -289,8 +289,7 @@ class LakebaseUtils:
                 logger.info(f"Creating Lakebase project '{self.instance_name}'")
                 project = self.workspace_client.postgres.create_project(
                     project_id=self.instance_name, project=Project(spec=ProjectSpec())
-                )
-                time.sleep(10)
+                ).wait()
             else:
                 raise Exception(f"Lakebase project '{self.instance_name}' does not exist")
 
@@ -305,8 +304,7 @@ class LakebaseUtils:
                     parent=self.project_resource_name,
                     branch_id=self.branch_name,
                     branch=Branch(spec=BranchSpec(no_expiry=True)),
-                )
-                time.sleep(10)
+                ).wait()
             else:
                 raise Exception(f"Lakebase branch '{self.branch_name}' does not exist")
 
@@ -335,9 +333,8 @@ class LakebaseUtils:
                             autoscaling_limit_max_cu=self.max_cu,
                         )
                     ),
-                )
+                ).wait()
                 self.endpoint_resource_name = endpoint.name
-                time.sleep(10)
             else:
                 raise Exception(f"Lakebase endpoint '{self.instance_name}' does not exist")
 
