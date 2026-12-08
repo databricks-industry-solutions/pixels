@@ -326,10 +326,10 @@
     var LIVE_WINDOW_MS = 3 * BUCKET_S * 1000;   // a worker counts as live if it reported this recently
 
     var WINDOW_CFG = {
-        '5m':  { refresh: null },
-        '30m': { refresh: 30000 },
-        '1h':  { refresh: 60000 },
-        '8h':  { refresh: 300000 }
+        '5m':  { refresh: null,   seconds: 5 * 60 },
+        '30m': { refresh: 30000,  seconds: 30 * 60 },
+        '1h':  { refresh: 60000,  seconds: 60 * 60 },
+        '8h':  { refresh: 300000, seconds: 8 * 60 * 60 }
     };
     var selectedWindow = '5m';
     var windowRefreshTimer = null;
@@ -544,15 +544,21 @@
 
     /* ── Aggregation ─────────────────────────────────────────── */
 
+    // Size buckets from the selected window so MAX_BUCKETS covers all of it.
+    function bucketSeconds() {
+        var cfg = WINDOW_CFG[selectedWindow];
+        return Math.max(BUCKET_S, Math.ceil((cfg ? cfg.seconds : 0) / MAX_BUCKETS));
+    }
+
     function buildBuckets(rows) {
-        var buckets = {};
+        var buckets = {}, size = bucketSeconds();
         rows.forEach(function (r) {
-            var b = Math.floor(ms(r) / 1000 / BUCKET_S);
+            var b = Math.floor(ms(r) / 1000 / size);
             (buckets[b] = buckets[b] || {})[pidOf(r)] = r;
         });
         return Object.keys(buckets).map(Number).sort(function (a, b) { return a - b; })
             .slice(-MAX_BUCKETS)
-            .map(function (b) { return { t: b * BUCKET_S * 1000, workers: buckets[b] }; });
+            .map(function (b) { return { t: b * size * 1000, workers: buckets[b] }; });
     }
 
     /* ── Render ──────────────────────────────────────────────── */

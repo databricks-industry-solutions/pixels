@@ -175,20 +175,41 @@ def format_dicomweb_response(results: List[List[Any]], columns: List[str]) -> Li
 # -------------------------------------------------------------------------
 
 
-def _strip_inline_binary(element: Any, max_len: int) -> Any:
-    """Drop ``InlineBinary`` values longer than *max_len*, recursing into SQ items."""
+# Palette colour LUT data always stays inline: cornerstone only accepts it as
+# bytes or InlineBinary and does not resolve a BulkDataURI for it.
+INLINE_ALWAYS_TAGS = frozenset(
+    {
+        "00281201",  # Red Palette Color Lookup Table Data
+        "00281202",  # Green Palette Color Lookup Table Data
+        "00281203",  # Blue Palette Color Lookup Table Data
+        "00281204",  # Alpha Palette Color Lookup Table Data
+        "00281221",  # Segmented Red Palette Color Lookup Table Data
+        "00281222",  # Segmented Green Palette Color Lookup Table Data
+        "00281223",  # Segmented Blue Palette Color Lookup Table Data
+    }
+)
+
+
+def _inline_to_bulkdata(tag: str, element: Any, max_len: int, uri_prefix: str) -> Any:
+    """Replace ``InlineBinary`` values longer than *max_len* with a
+    ``BulkDataURI`` of ``{uri_prefix}/{tag}``, recursing into SQ items as
+    ``{uri_prefix}/{sq_tag}/{item_index}/{tag}``."""
     if not isinstance(element, dict):
         return element
+    path = f"{uri_prefix}/{tag}"
     inline = element.get("InlineBinary")
-    if isinstance(inline, str) and len(inline) > max_len:
+    if isinstance(inline, str) and len(inline) > max_len and tag.upper() not in INLINE_ALWAYS_TAGS:
         element = {k: v for k, v in element.items() if k != "InlineBinary"}
+        element["BulkDataURI"] = path
     items = element.get("Value")
     if element.get("vr") == "SQ" and isinstance(items, list):
         element["Value"] = [
-            {k: _strip_inline_binary(v, max_len) for k, v in item.items()}
-            if isinstance(item, dict)
-            else item
-            for item in items
+            (
+                {k: _inline_to_bulkdata(k, v, max_len, f"{path}/{i}") for k, v in item.items()}
+                if isinstance(item, dict)
+                else item
+            )
+            for i, item in enumerate(items)
         ]
     return element
 
@@ -203,12 +224,21 @@ def filter_dicom_json(raw_json: str, inline_binary_max: int | None = None) -> st
 
     Only keys matching the 8-hex-character DICOM tag format are kept.  When
     *inline_binary_max* is set, ``InlineBinary`` values longer than it are
-    removed at any depth (the element keeps its ``vr``).
+    replaced at any depth by a ``BulkDataURI``
+    (``instances/{sop}/bulkdata/{tag path}``, relative to the series) served
+    by the WADO-RS bulkdata route.  Instances without a SOP Instance UID keep
+    their values inline.
     """
     obj = json.loads(raw_json)
     filtered = {k: v for k, v in obj.items() if _DICOM_TAG_RE.match(k)}
     if inline_binary_max is not None:
-        filtered = {k: _strip_inline_binary(v, inline_binary_max) for k, v in filtered.items()}
+        sop = (filtered.get("00080018") or {}).get("Value") or [None]
+        if isinstance(sop[0], str) and sop[0]:
+            prefix = f"instances/{sop[0]}/bulkdata"
+            filtered = {
+                k: _inline_to_bulkdata(k, v, inline_binary_max, prefix)
+                for k, v in filtered.items()
+            }
     return json.dumps(filtered)
 
 

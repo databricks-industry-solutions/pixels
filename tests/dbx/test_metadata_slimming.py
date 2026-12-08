@@ -2,9 +2,9 @@
 Unit tests for WADO-RS metadata slimming.
 
 Tests cover:
-- filter_dicom_json (non-DICOM keys, oversized InlineBinary at any depth)
+- filter_dicom_json (non-DICOM keys, oversized InlineBinary -> BulkDataURI at any depth)
 - _stream_metadata_array (valid JSON array, batched chunks, row stream closed)
-- series/study metadata queries (warehouse-side slimming expression)
+- series/study metadata queries (warehouse-side BulkDataURI expression)
 """
 
 # -- sys.path fix ----------------------------------------------------------
@@ -62,14 +62,58 @@ class TestFilterDicomJson:
         out = json.loads(filter_dicom_json(_meta()))
         assert out["200D3CF4"]["InlineBinary"] == _BIG
 
-    def test_strips_large_inline_binary_keeps_vr(self):
+    def test_large_inline_binary_becomes_bulkdata_uri(self):
         out = json.loads(filter_dicom_json(_meta(), inline_binary_max=4096))
-        assert out["200D3CF4"] == {"vr": "OB"}
+        assert out["200D3CF4"] == {
+            "vr": "OB",
+            "BulkDataURI": "instances/1.2.3/bulkdata/200D3CF4",
+        }
         assert out["00091001"]["InlineBinary"] == _SMALL
 
-    def test_strips_nested_inline_binary(self):
-        out = json.loads(filter_dicom_json(_meta(), inline_binary_max=4096))
-        assert out["00880200"]["Value"] == [{"7FE00010": {"vr": "OW"}}]
+    def test_standard_rendering_elements_become_bulkdata_uri(self):
+        raw = _meta(
+            **{
+                "60003000": {"vr": "OW", "InlineBinary": _BIG},
+                "00420011": {"vr": "OB", "InlineBinary": _BIG},
+            }
+        )
+        out = json.loads(filter_dicom_json(raw, inline_binary_max=4096))
+        assert out["60003000"]["BulkDataURI"] == "instances/1.2.3/bulkdata/60003000"
+        assert out["00420011"]["BulkDataURI"] == "instances/1.2.3/bulkdata/00420011"
+        assert "InlineBinary" not in out["60003000"]
+
+    def test_nested_inline_binary_gets_path_uri(self):
+        raw = _meta(
+            **{
+                "54000100": {
+                    "vr": "SQ",
+                    "Value": [
+                        {"003A0005": {"vr": "US", "Value": [12]}},
+                        {"54001010": {"vr": "OW", "InlineBinary": _BIG}},
+                    ],
+                }
+            }
+        )
+        out = json.loads(filter_dicom_json(raw, inline_binary_max=4096))
+        assert out["54000100"]["Value"][0] == {"003A0005": {"vr": "US", "Value": [12]}}
+        assert out["54000100"]["Value"][1]["54001010"] == {
+            "vr": "OW",
+            "BulkDataURI": "instances/1.2.3/bulkdata/54000100/1/54001010",
+        }
+        assert out["00880200"]["Value"][0]["7FE00010"]["BulkDataURI"] == (
+            "instances/1.2.3/bulkdata/00880200/0/7FE00010"
+        )
+
+    def test_palette_lut_data_stays_inline(self):
+        raw = _meta(**{"00281201": {"vr": "OW", "InlineBinary": _BIG}})
+        out = json.loads(filter_dicom_json(raw, inline_binary_max=4096))
+        assert out["00281201"] == {"vr": "OW", "InlineBinary": _BIG}
+
+    def test_without_sop_uid_keeps_inline_binary(self):
+        obj = json.loads(_meta())
+        del obj["00080018"]
+        out = json.loads(filter_dicom_json(json.dumps(obj), inline_binary_max=4096))
+        assert out["200D3CF4"]["InlineBinary"] == _BIG
 
 
 class _RowStream:
@@ -124,6 +168,14 @@ class TestMetadataQueries:
             "study_uid": "1.2",
             "series_uid": "1.2.3",
         }
+
+    def test_query_emits_bulkdata_uri_and_falls_back_to_raw_meta(self):
+        query, _ = build_series_metadata_query("main.pixels.object_catalog", "1.2", "1.2.3")
+        assert '"BulkDataURI":"instances/' in query
+        assert "'/bulkdata/'" in query
+        assert "'00281201'" in query  # palette LUT data stays inline
+        assert "coalesce(concat(" in query
+        assert "meta::string) AS meta" in query
 
     def test_study_query_slims_on_warehouse(self):
         query, _ = build_study_metadata_query("main.pixels.object_catalog", "1.2")

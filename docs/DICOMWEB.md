@@ -251,9 +251,10 @@ attribute filters via `utils/queries.py`.
 
 | Method | Path                                                                               | Description                                                           |
 | ------ | ---------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| `GET`  | `/api/dicomweb/studies/{study}/series/{series}/metadata`                           | Streaming JSON metadata (oversized binary/private elements dropped)  |
+| `GET`  | `/api/dicomweb/studies/{study}/series/{series}/metadata`                           | Streaming JSON metadata (oversized binary values as `BulkDataURI`)    |
 | `GET`  | `/api/dicomweb/studies/{study}/series/{series}/instances/{sop}`                    | Full DICOM file stream from Volumes                                   |
 | `GET`  | `/api/dicomweb/studies/{study}/series/{series}/instances/{sop}/frames/{frameList}` | Streaming multipart/related frame response                            |
+| `GET`  | `/api/dicomweb/studies/{study}/series/{series}/instances/{sop}/bulkdata/{tagPath}` | Bytes of one element referenced by a `BulkDataURI`                    |
 
 
 Frame retrieval uses the 3-tier BOT cache (see §6). Each frame is yielded to
@@ -335,7 +336,7 @@ See §7 for the detailed dual-path design.
 | `PIXELS_STREAM_STATES_MAX`      | `256`                                                 | Completed progressive-stream states kept per worker                                |
 | `DICOMWEB_MAX_CONNECTIONS`      | `200`                                                 | Max concurrent outbound HTTP connections to Volumes                                |
 | `DICOMWEB_MAX_KEEPALIVE`        | `100`                                                 | Max keepalive connections                                                          |
-| `DICOMWEB_METRICS_INTERVAL`     | `1`                                                   | Seconds between metrics snapshots                                                  |
+| `DICOMWEB_METRICS_INTERVAL`     | `5`                                                   | Seconds between metrics snapshots                                                  |
 
 
 ---
@@ -455,11 +456,21 @@ network call.
 
 - Series / study metadata — streamed as a JSON array in batched chunks.
   Ingestion stores binary elements (OB/OW/UN/…) inline as base64, so vendor
-  private blobs can make one instance tens of MB. The warehouse query drops
-  top-level elements larger than `PIXELS_METADATA_INLINE_BINARY_MAX` characters
-  that are binary or private (odd group) before they reach the gateway; the
-  gateway then removes non-DICOM keys and any remaining oversized
-  `InlineBinary` inside sequences (the element keeps its `vr`)
+  private blobs can make one instance tens of MB. The warehouse query replaces
+  top-level `InlineBinary` values larger than `PIXELS_METADATA_INLINE_BINARY_MAX`
+  characters with `{"vr": …, "BulkDataURI": "instances/{sop}/bulkdata/{tag}"}`
+  (relative to the series) before they reach the gateway; the gateway then
+  removes non-DICOM keys and rewrites any remaining oversized `InlineBinary`
+  inside sequences the same way, with a tag path such as
+  `bulkdata/54000100/0/54001010`. Palette colour LUT data (0028,1201–1204 and
+  0028,1221–1223) always stays inline, because cornerstone does not resolve a
+  `BulkDataURI` for it. If the warehouse cannot parse an instance's `meta`, the
+  raw value is returned so the instance is never dropped
+- Bulkdata retrieval — `…/instances/{sop}/bulkdata/{tagPath}` returns the
+  decoded bytes of one element (read from `meta` on the warehouse) as
+  `application/octet-stream`, or `multipart/related` when the `Accept` header
+  asks for it. OHIF fetches these on demand (overlays, waveforms, encapsulated
+  PDFs) with `bulkDataURI.enabled` and `singlepart: "bulkdata"`
 - Instance retrieval — full DICOM Part-10 file, streamed, with
 `Content-Length` when available and `Cache-Control: private, max-age=3600`
 - Frame retrieval — `multipart/related` response, one part per frame:
@@ -920,11 +931,11 @@ downsampling to ≤ `max_points` (default 300) for lean responses.
 | `PIXELS_STREAM_STATES_MAX`            | No             | `256`                     | Completed stream states kept per worker                       |
 | `DICOMWEB_MAX_CONNECTIONS`            | No             | `200`                     | Volumes connection pool                                       |
 | `DICOMWEB_MAX_KEEPALIVE`              | No             | `100`                     | Volumes keepalive pool                                        |
-| `DICOMWEB_METRICS_INTERVAL`           | No             | `1`                       | Metrics push interval (s)                                     |
+| `DICOMWEB_METRICS_INTERVAL`           | No             | `5`                       | Metrics push interval (s)                                     |
 | `DICOMWEB_ANYIO_THREAD_TOKENS`        | No             | `128`                     | AnyIO thread limiter for sync workloads                       |
 | `DICOMWEB_ENABLE_WADO_SERIES_PRIMING` | No             | `false`                   | Enable opportunistic series-level pre-priming                 |
 | `PIXELS_QIDO_MAX_LIMIT`               | No             | `1000`                    | Hard cap on QIDO-RS study-search rows (applies even when `?limit` is omitted)  |
-| `PIXELS_METADATA_INLINE_BINARY_MAX`   | No             | `4096`                    | WADO-RS metadata: drop binary/private elements and `InlineBinary` values larger than this (chars) |
+| `PIXELS_METADATA_INLINE_BINARY_MAX`   | No             | `4096`                    | WADO-RS metadata: `InlineBinary` values larger than this (chars) become `BulkDataURI` references |
 | `MALLOC_ARENA_MAX`                    | No             | `2`                       | glibc malloc arenas per worker; keeps RSS from staying high after frame bursts |
 | `PIXELS_FRAME_GZIP_LEVEL`             | No             | `1`                       | gzip level for frames with native (uncompressed) transfer syntax when the client accepts gzip; `0` disables |
 | `PIXELS_WADO_PREFETCH_WAIT_S`         | No             | `0.05`                    | Max wait to consume prefetched bytes before fallback          |

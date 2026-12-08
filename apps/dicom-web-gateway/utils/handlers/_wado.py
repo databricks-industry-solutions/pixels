@@ -4,6 +4,7 @@ WADO-RS / WADO-URI / Path-resolution / Prime handlers.
 * GET  /api/dicomweb/studies/{study}/series/{series}/metadata
 * GET  /api/dicomweb/studies/{study}/series/{series}/instances/{instance}
 * GET  /api/dicomweb/studies/{…}/instances/{instance}/frames/{frameList}
+* GET  /api/dicomweb/studies/{…}/instances/{instance}/bulkdata/{tagPath}
 * GET  /api/dicomweb/wado?requestType=WADO&studyUID=…&objectUID=…
 * POST /api/dicomweb/resolve_paths
 * POST /api/dicomweb/prime
@@ -51,7 +52,23 @@ except ValueError:
 
 
 def _accepts_gzip(request: Request) -> bool:
-    return "gzip" in request.headers.get("accept-encoding", "").lower()
+    """True if ``Accept-Encoding`` allows gzip with q > 0.
+
+    An explicit ``gzip`` entry takes precedence over the ``*`` wildcard.
+    """
+    qvalues: dict[str, float] = {}
+    for coding in request.headers.get("accept-encoding", "").lower().split(","):
+        name, _, params = coding.partition(";")
+        q = 1.0
+        for param in params.split(";"):
+            key, _, value = param.partition("=")
+            if key.strip() == "q":
+                try:
+                    q = float(value)
+                except ValueError:
+                    q = 0.0
+        qvalues[name.strip()] = q
+    return qvalues.get("gzip", qvalues.get("*", 0.0)) > 0
 
 
 def _gzip_stream(chunks: Iterable[bytes], level: int) -> Iterator[bytes]:
@@ -75,8 +92,9 @@ def dicomweb_wado_series_metadata(
 ) -> StreamingResponse:
     """GET /api/dicomweb/studies/{study}/series/{series}/metadata
 
-    Streams the JSON array directly from Arrow batches — the ``meta``
-    column is already valid JSON so no parse/serialize round-trip is needed.
+    Streams the JSON array from Arrow batches.  Each ``meta`` is slimmed on
+    the warehouse and filtered per instance (``filter_dicom_json``), with
+    oversized binary values replaced by ``BulkDataURI`` references.
     """
     logger.debug(
         "WADO_METADATA req_id=%s study=%s series=%s",
@@ -155,6 +173,56 @@ def dicomweb_wado_instance(
     return StreamingResponse(
         iterate_in_threadpool(stream), media_type="application/dicom", headers=headers
     )
+
+
+@timing_decorator
+def dicomweb_wado_bulkdata(
+    request: Request,
+    study_instance_uid: str,
+    series_instance_uid: str,
+    sop_instance_uid: str,
+    tag_path: str,
+) -> Response:
+    """GET /api/dicomweb/studies/{study}/series/{series}/instances/{instance}/bulkdata/{tagPath}
+
+    Returns the bytes of one oversized element that the metadata routes
+    replaced with a ``BulkDataURI``.  Single part ``application/octet-stream``
+    by default (what OHIF requests with ``singlepart: bulkdata``), or
+    ``multipart/related`` when the ``Accept`` header asks for it.
+    """
+    try:
+        wrapper = get_dicomweb_wrapper(request)
+        data = wrapper.retrieve_bulkdata(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            tag_path,
+        )
+    except Exception:
+        logger.error(
+            "WADO_BULKDATA_FAIL req_id=%s study=%s series=%s instance=%s tag_path=%s",
+            current_request_id(),
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            tag_path,
+            exc_info=True,
+        )
+        raise
+    headers = {"Cache-Control": "private, max-age=3600"}
+    if "multipart/related" in request.headers.get("accept", "").lower():
+        boundary = f"BOUNDARY_{uuid.uuid4()}"
+        body = (
+            f"--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n".encode()
+            + data
+            + f"\r\n--{boundary}--\r\n".encode()
+        )
+        return Response(
+            content=body,
+            media_type=f"multipart/related; type=application/octet-stream; boundary={boundary}",
+            headers=headers,
+        )
+    return Response(content=data, media_type="application/octet-stream", headers=headers)
 
 
 @timing_decorator

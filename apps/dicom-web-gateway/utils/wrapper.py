@@ -11,6 +11,8 @@ Authorization is handled by the ``DatabricksSQLClient`` which supports
 both App auth and User (OBO) auth.
 """
 
+import base64
+import binascii
 import os
 import threading
 import time
@@ -44,6 +46,7 @@ from .dicom_tags import filter_dicom_json, format_dicomweb_response
 from .queries import (
     METADATA_INLINE_BINARY_MAX,
     build_all_series_query,
+    build_bulkdata_query,
     build_instance_path_query,
     build_instances_query,
     build_series_instance_paths_query,
@@ -600,6 +603,43 @@ class DICOMwebDatabricksWrapper:
             raise HTTPException(status_code=404, detail="Study not found or no instances")
 
         return _stream_metadata_array(first_row, row_stream, "study metadata")
+
+    @timing_decorator
+    def retrieve_bulkdata(
+        self,
+        study_instance_uid: str,
+        series_instance_uid: str,
+        sop_instance_uid: str,
+        tag_path: str,
+    ) -> bytes:
+        """
+        WADO-RS: return the raw bytes of one bulkdata element.
+
+        Serves the ``BulkDataURI`` references emitted by the metadata routes
+        for oversized ``InlineBinary`` values.  *tag_path* is a tag, or a
+        ``{sq_tag}/{item_index}/{tag}…`` path for elements nested in sequences.
+        """
+        try:
+            query, params = build_bulkdata_query(
+                self._table,
+                study_instance_uid,
+                series_instance_uid,
+                sop_instance_uid,
+                tag_path,
+            )
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid bulkdata tag path")
+        rows = self._query(query, params)
+        if not rows or not rows[0][0]:
+            raise HTTPException(status_code=404, detail="Bulkdata not found")
+        try:
+            return base64.b64decode(rows[0][0])
+        except (binascii.Error, ValueError):
+            logger.error(f"WADO-RS: invalid base64 bulkdata for {sop_instance_uid}/{tag_path}")
+            raise HTTPException(
+                status_code=500,
+                detail="Internal server error -- check gateway logs for details",
+            )
 
     @timing_decorator
     def retrieve_instance(

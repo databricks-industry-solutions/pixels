@@ -722,3 +722,24 @@ class TestStreamerBounds:
             assert newest is not None and os.path.exists(newest.local_path)
             assert streamer.get_state("/test/disk_0.dcm") is None
             assert streamer.stats["evicted_files"] >= 2
+
+    def test_invalid_states_max_falls_back_to_default(self, monkeypatch):
+        monkeypatch.setenv("PIXELS_STREAM_STATES_MAX", "not-a-number")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            streamer = ProgressiveFileStreamer(cache_dir=tmpdir)
+            assert streamer._max_states == ProgressiveFileStreamer._DEFAULT_MAX_STATES
+
+    def test_disk_budget_removes_only_stale_part_files(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            streamer = ProgressiveFileStreamer(cache_dir=tmpdir)
+            stale = os.path.join(tmpdir, "abc.pixeldata.1234.part")
+            live = os.path.join(tmpdir, "def.pixeldata.5678.part")
+            for path in (stale, live):
+                with open(path, "wb") as fh:
+                    fh.write(b"x" * 100)
+            old = time.time() - streamer._STALE_PART_S - 60
+            os.utime(stale, (old, old))
+            streamer._last_disk_check = 0.0
+            streamer._enforce_disk_budget()
+            assert not os.path.exists(stale)
+            assert os.path.exists(live)

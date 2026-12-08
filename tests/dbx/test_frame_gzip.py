@@ -88,3 +88,21 @@ def test_gzip_disabled_by_level_zero(monkeypatch):
     response, body = _frames_response(monkeypatch, "1.2.840.10008.1.2.1", "gzip")
     assert "content-encoding" not in response.headers
     assert body.count(_FRAME) == 2
+
+
+@pytest.mark.parametrize(
+    "accept_encoding, expected",
+    [
+        ("gzip, deflate, br", True),
+        ("GZIP", True),
+        ("gzip;q=0.5", True),
+        ("*", True),
+        ("gzip;q=0", False),
+        ("gzip; q=0.0, deflate", False),
+        ("gzip;q=0, *", False),
+        ("deflate, br", False),
+        (None, False),
+    ],
+)
+def test_accepts_gzip_honours_qvalues(accept_encoding, expected):
+    assert _wado._accepts_gzip(_request(accept_encoding)) is expected

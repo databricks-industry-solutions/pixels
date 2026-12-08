@@ -1129,6 +1129,7 @@ class ProgressiveFileStreamer:
     _DEFAULT_MAX_CACHE_BYTES = 5 * 1024**3  # 5 GB
     _DEFAULT_MAX_STATES = 256
     _DISK_CHECK_INTERVAL_S = 10.0
+    _STALE_PART_S = 600.0
 
     def __init__(
         self,
@@ -1140,7 +1141,12 @@ class ProgressiveFileStreamer:
         # PIXELS_STREAM_STATES_MAX the oldest completed ones are dropped.
         self._states: OrderedDict[str, _FileStreamState] = OrderedDict()
         self._lock = threading.Lock()
-        self._max_states = max(1, int(os.environ.get("PIXELS_STREAM_STATES_MAX", self._DEFAULT_MAX_STATES)))
+        try:
+            self._max_states = max(
+                1, int(os.environ.get("PIXELS_STREAM_STATES_MAX", self._DEFAULT_MAX_STATES))
+            )
+        except (TypeError, ValueError):
+            self._max_states = self._DEFAULT_MAX_STATES
         self._evicted_states = 0
         self._evicted_files = 0
         self._last_disk_check = 0.0
@@ -1259,7 +1265,13 @@ class ProgressiveFileStreamer:
             try:
                 with os.scandir(self._cache_dir) as it:
                     for entry in it:
-                        if entry.is_file() and entry.name.endswith(".pixeldata"):
+                        if not entry.is_file():
+                            continue
+                        if entry.name.endswith(".part"):
+                            # A worker killed mid-stream leaves its .part file
+                            # behind; live streams write theirs continuously.
+                            self._remove_stale_part(entry)
+                        elif entry.name.endswith(".pixeldata"):
                             st = entry.stat()
                             files.append((st.st_mtime, st.st_size, entry.path))
                             total += st.st_size
@@ -1290,6 +1302,15 @@ class ProgressiveFileStreamer:
                 )
         finally:
             self._disk_lock.release()
+
+    def _remove_stale_part(self, entry: os.DirEntry) -> None:
+        """Delete a ``.part`` file not written to for ``_STALE_PART_S``."""
+        try:
+            if time.time() - entry.stat().st_mtime > self._STALE_PART_S:
+                os.unlink(entry.path)
+                logger.info(f"Frame cache: removed stale partial file {entry.name}")
+        except OSError:
+            pass
 
     def _stream_worker(
         self,

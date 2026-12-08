@@ -76,7 +76,7 @@ Environment variables (set in ``app.yml``)::
                                     Volumes (default: 200)
     DICOMWEB_MAX_KEEPALIVE          Max keep-alive connections (default: 100)
     DICOMWEB_METRICS_INTERVAL       Seconds between metrics snapshots pushed
-                                    to the metrics store (default: 1)
+                                    to the metrics store (default: 5)
 """
 
 import asyncio
@@ -103,6 +103,7 @@ from utils.handlers import (
     dicomweb_qido_studies,
     dicomweb_resolve_paths,
     dicomweb_stow_studies,
+    dicomweb_wado_bulkdata,
     dicomweb_wado_instance,
     dicomweb_wado_instance_frames,
     dicomweb_wado_series_metadata,
@@ -124,7 +125,7 @@ from utils.metrics_store import get_store
 
 logger = logging.getLogger("DICOMweb.Gateway")
 
-_METRICS_INTERVAL = float(os.getenv("DICOMWEB_METRICS_INTERVAL", "1"))
+_METRICS_INTERVAL = float(os.getenv("DICOMWEB_METRICS_INTERVAL", "5"))
 _WADO_DIAG_HEADERS = os.getenv("DICOMWEB_WADO_DIAG_HEADERS", "false").strip().lower() in (
     "1",
     "true",
@@ -600,6 +601,21 @@ def retrieve_instance(
     sop_uid: str,
 ):
     return dicomweb_wado_instance(request, study_uid, series_uid, sop_uid)
+
+
+@app.get(
+    "/api/dicomweb/studies/{study_uid}/series/{series_uid}"
+    "/instances/{sop_uid}/bulkdata/{tag_path:path}",
+    tags=["WADO-RS"],
+)
+def retrieve_bulkdata(
+    request: Request,
+    study_uid: str,
+    series_uid: str,
+    sop_uid: str,
+    tag_path: str,
+):
+    return dicomweb_wado_bulkdata(request, study_uid, series_uid, sop_uid, tag_path)
 
 
 # ── WADO-URI (legacy) ────────────────────────────────────────────────────
