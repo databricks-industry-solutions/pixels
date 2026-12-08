@@ -426,16 +426,19 @@ BULKDATA_TAG_PATH_RE = re.compile(r"^[0-9A-Fa-f]{8}(/\d{1,6}/[0-9A-Fa-f]{8})*$")
 
 def bulkdata_json_path(tag_path: str) -> str:
     """Translate a bulkdata tag path (``54000100/0/54001010``) to a JSON path
-    (``$['54000100'].Value[0]['54001010'].InlineBinary``).
+    (``$.54000100.Value[0].54001010.InlineBinary``).
+
+    Dot notation, because ``get_json_object`` on Databricks SQL does not
+    resolve single-quoted bracket keys; tags are validated hex, so safe.
 
     Raises ``ValueError`` if *tag_path* is not a valid tag path.
     """
     if not BULKDATA_TAG_PATH_RE.match(tag_path):
         raise ValueError(f"Invalid bulkdata tag path: {tag_path!r}")
     parts = tag_path.split("/")
-    path = f"$['{parts[0]}']"
+    path = f"$.{parts[0]}"
     for idx, tag in zip(parts[1::2], parts[2::2]):
-        path += f".Value[{int(idx)}]['{tag}']"
+        path += f".Value[{int(idx)}].{tag}"
     return path + ".InlineBinary"
 
 

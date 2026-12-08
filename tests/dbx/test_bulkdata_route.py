@@ -33,15 +33,15 @@ _DATA = bytes(range(256)) * 64
 
 class TestBulkdataQuery:
     def test_top_level_json_path(self):
-        assert bulkdata_json_path("60003000") == "$['60003000'].InlineBinary"
+        assert bulkdata_json_path("60003000") == "$.60003000.InlineBinary"
 
     def test_nested_json_path(self):
         assert bulkdata_json_path("54000100/0/54001010") == (
-            "$['54000100'].Value[0]['54001010'].InlineBinary"
+            "$.54000100.Value[0].54001010.InlineBinary"
         )
 
     def test_tag_path_keeps_stored_key_case(self):
-        assert bulkdata_json_path("7fe00010") == "$['7fe00010'].InlineBinary"
+        assert bulkdata_json_path("7fe00010") == "$.7fe00010.InlineBinary"
 
     @pytest.mark.parametrize(
         "tag_path",
@@ -69,7 +69,7 @@ class TestBulkdataQuery:
             "study_uid": "1.2",
             "series_uid": "1.2.3",
             "sop_uid": "1.2.3.4",
-            "json_path": "$['60003000'].InlineBinary",
+            "json_path": "$.60003000.InlineBinary",
         }
         assert "60003000" not in query and "1.2.3.4" not in query
         assert "get_json_object(meta::string, %(json_path)s)" in query
@@ -94,7 +94,7 @@ class TestRetrieveBulkdata:
     def test_decodes_inline_binary(self):
         fake = _FakeSqlWrapper([[base64.b64encode(_DATA).decode()]])
         assert fake.retrieve_bulkdata("1.2", "1.2.3", "1.2.3.4", "60003000") == _DATA
-        assert fake.queries[0][1]["json_path"] == "$['60003000'].InlineBinary"
+        assert fake.queries[0][1]["json_path"] == "$.60003000.InlineBinary"
 
     @pytest.mark.parametrize("rows", [[], [[None]]])
     def test_missing_value_is_404(self, rows):
