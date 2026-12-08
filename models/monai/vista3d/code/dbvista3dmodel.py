@@ -55,11 +55,24 @@ class DBVISTA3DModel(DBModel):
         parser = bundle.ConfigParser()
         parser.read_config(self.conf_file)
 
-        self.logger.warning(f"VISTA3D - downloading model")
-        bundle.download("vista3d",bundle_dir="/tmp/vista/bundles/")
-        self.logger.warning(f"VISTA3D - model download completed")
+        # The weights ship inside the registered model (artifact "vista3d_model").
+        # Link them where infer.yaml expects them: <bundle_root>/model.pt.
+        infer_conf = parser.get_parsed_content("infer")
+        ckpt_name = infer_conf["ckpt_name"]
+        os.makedirs(infer_conf["output_path"], exist_ok=True)
+        artifacts = getattr(context, "artifacts", None) or {}
+        if "vista3d_model" in artifacts:
+            if os.path.lexists(ckpt_name):
+                os.remove(ckpt_name)
+            os.symlink(artifacts["vista3d_model"], ckpt_name)
+            self.logger.warning(f"VISTA3D - using model weights from the registered model")
+        else:
+            # Local testing without a logged model: download the pinned, hash-checked bundle
+            from common.utils import download_vista3d_weights
+            download_vista3d_weights(os.path.dirname(ckpt_name))
+            self.logger.warning(f"VISTA3D - downloaded pinned model weights")
 
-        self.output_path = parser.get_parsed_content("infer")["output_path"]
+        self.output_path = infer_conf["output_path"]
 
         super().load_context(context)
 

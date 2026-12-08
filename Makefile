@@ -31,7 +31,7 @@ build:
 		echo "Created dist/ohif.tar.gz ($$(du -sh dist/ohif.tar.gz | cut -f1))"; \
 	fi
 	@if [ -d models/monai ]; then \
-		tar czf dist/vista3d.tar.gz --exclude='model' --exclude='assets' \
+		tar czf dist/vista3d.tar.gz --exclude='model' --exclude='assets' --exclude='artifacts/vista3d' \
 			-s ',^monai/,vista3d/,' -s ',^monai$$,vista3d,' -C models monai; \
 		echo "Created dist/vista3d.tar.gz ($$(du -sh dist/vista3d.tar.gz | cut -f1))"; \
 	fi
