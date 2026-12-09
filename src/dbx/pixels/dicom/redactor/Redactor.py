@@ -33,6 +33,11 @@ class Redactor:
             trigger_interval="30 seconds",
             max_files_per_trigger=100
         )
+
+    Batch (no table), e.g. for jobs built from VLM detections with
+    ``dbx.pixels.dicom.dicom_vlm_redactor.vlm_redaction_jobs``:
+
+        results = Redactor(spark).redact(jobs_df, volume='catalog.schema.volume', dest_base_path='/redacted')
     """
 
     def __init__(self, spark):
@@ -115,41 +120,7 @@ class Redactor:
         if batch_df.isEmpty():
             return
 
-        processed_df = (
-            batch_df.withColumn(
-                "file_path",
-                fn.explode(fn.variant_get("redaction_json", "$.filesToEdit", "array<string>")),
-            )
-            .withColumn(
-                "redaction_result",
-                redact_file_udf(
-                    fn.col("file_path"),
-                    fn.to_json(fn.col("redaction_json")),
-                    fn.col("redaction_id"),
-                    fn.col("new_series_instance_uid"),
-                    fn.lit(self.volume),
-                    fn.lit(self.dest_base_path),
-                ),
-            )
-            .groupBy("redaction_id")
-            .agg(
-                fn.collect_set(fn.col("redaction_result.output_file_path")).alias(
-                    "output_file_paths"
-                ),
-                fn.max(fn.col("redaction_result.status")).alias("status"),
-                fn.collect_list(fn.col("redaction_result.error_message")).alias("error_messages"),
-                fn.min(fn.col("redaction_result.processing_start_timestamp")).alias(
-                    "processing_start_timestamp"
-                ),
-                fn.max(fn.col("redaction_result.processing_end_timestamp")).alias(
-                    "processing_end_timestamp"
-                ),
-                fn.max(fn.col("redaction_result.processing_duration_seconds")).alias(
-                    "processing_duration_seconds"
-                ),
-                fn.current_timestamp().alias("update_timestamp"),
-            )
-        )
+        processed_df = self._redact_jobs(batch_df, self.volume, self.dest_base_path)
 
         from delta.tables import DeltaTable
 
@@ -170,6 +141,67 @@ class Redactor:
                 }
             )
         ).execute()
+
+    def redact(self, jobs_df, volume: str = None, dest_base_path: str = "/redacted"):
+        """
+        Batch-redact jobs without a redaction table: same per-file processing as process_from_table.
+
+        Args:
+            jobs_df: DataFrame with the redaction table columns used here: redaction_id,
+                redaction_json (VARIANT or JSON string) and new_series_instance_uid
+            volume: 'catalog.schema.volume' used to resolve a relative dest_base_path
+            dest_base_path: output directory (absolute, or relative to `volume`); files are written
+                to <dest>/<redaction_id>/<file name>
+
+        Returns:
+            DataFrame per redaction_id: source_file_paths, output_file_paths, status (SUCCESS / FAILED),
+            error_messages, processing timestamps and duration.
+        """
+        if "status" in jobs_df.columns:  # same rule as process_from_table: only PENDING jobs
+            jobs_df = jobs_df.filter(fn.col("status") == fn.lit("PENDING"))
+        if dict(jobs_df.dtypes).get("redaction_json") == "string":
+            jobs_df = jobs_df.withColumn("redaction_json", fn.parse_json("redaction_json"))
+        return self._redact_jobs(jobs_df, volume, dest_base_path)
+
+    @staticmethod
+    def _redact_jobs(batch_df, volume, dest_base_path):
+        """Explode filesToEdit, redact each file with redact_file_udf and aggregate per redaction_id."""
+        return (
+            batch_df.withColumn(
+                "file_path",
+                fn.explode(fn.variant_get("redaction_json", "$.filesToEdit", "array<string>")),
+            )
+            .withColumn(
+                "redaction_result",
+                redact_file_udf(
+                    fn.col("file_path"),
+                    fn.to_json(fn.col("redaction_json")),
+                    fn.col("redaction_id"),
+                    fn.col("new_series_instance_uid"),
+                    fn.lit(volume),
+                    fn.lit(dest_base_path),
+                ),
+            )
+            .groupBy("redaction_id")
+            .agg(
+                fn.collect_set(fn.col("file_path")).alias("source_file_paths"),  # not merged into the table
+                fn.collect_set(fn.col("redaction_result.output_file_path")).alias(
+                    "output_file_paths"
+                ),
+                fn.max(fn.col("redaction_result.status")).alias("status"),
+                fn.collect_list(fn.col("redaction_result.error_message")).alias("error_messages"),
+                fn.min(fn.col("redaction_result.processing_start_timestamp")).alias(
+                    "processing_start_timestamp"
+                ),
+                fn.max(fn.col("redaction_result.processing_end_timestamp")).alias(
+                    "processing_end_timestamp"
+                ),
+                fn.max(fn.col("redaction_result.processing_duration_seconds")).alias(
+                    "processing_duration_seconds"
+                ),
+                fn.current_timestamp().alias("update_timestamp"),
+            )
+        )
 
 
 @fn.udf(

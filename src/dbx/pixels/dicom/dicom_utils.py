@@ -1,8 +1,11 @@
 import base64
 import copy
+import hashlib
+import hmac
 import io
 import os
 from datetime import datetime, timezone
+from typing import Optional
 
 import numpy as np
 import pydicom
@@ -53,6 +56,19 @@ def check_pixel_data(ds: Dataset) -> Dataset | None:
     except AttributeError as e:
         logger.error(f"AttributeError: {e}. pixel_array does not exist in ds")
         return None
+
+
+# (7FE0,0010) Pixel Data, (7FE0,0008) Float Pixel Data, (7FE0,0009) Double Float Pixel Data
+PIXEL_DATA_TAGS = (0x7FE00010, 0x7FE00008, 0x7FE00009)
+
+
+def has_pixel_data(ds: Dataset) -> bool:
+    """True if the dataset carries image pixels (any pixel data element).
+
+    Metadata-only objects (SR, KO, PR, RTSTRUCT, ...) return False. Needs a dataset read without
+    ``stop_before_pixels`` (``defer_size`` is fine: presence is checked, values are not loaded).
+    """
+    return any(tag in ds for tag in PIXEL_DATA_TAGS)
 
 
 def remove_un_vr_elements(ds: Dataset) -> Dataset:
@@ -119,6 +135,169 @@ def extract_metadata(ds: Dataset, deep: bool = True, remove_un_tags: bool = Fals
     return js
 
 
+UID_DIGITS = "0123456789"
+
+
+def _uid_part_valid(part: str) -> bool:
+    # DICOM PS3.5 9.1: UID components are digits, no leading zero unless the component is "0"
+    return part == "0" or not part.startswith("0")
+
+
+def encrypt_uid_part(cipher, part: str) -> str:
+    """Format-preserving encryption of one UID component that never yields a leading zero.
+
+    FF3 permutes all n-digit strings, so ~10% of outputs start with "0" (invalid UID). Cycle-walking
+    (re-encrypt until valid) restricts the permutation to valid components: deterministic,
+    same length, reversible with ``decrypt_uid_part``. Already-valid outputs are unchanged.
+    """
+    cipher.alphabet = UID_DIGITS
+    out = cipher.encrypt(part)
+    while not _uid_part_valid(out):
+        out = cipher.encrypt(out)
+        if out == part:  # input outside the valid set (has a leading zero) and its cycle has none
+            raise ValueError(f"cannot encrypt UID component {part!r} to a valid component")
+    return out
+
+
+def decrypt_uid_part(cipher, part: str) -> str:
+    """Inverse of ``encrypt_uid_part`` for components produced from valid inputs."""
+    cipher.alphabet = UID_DIGITS
+    out = cipher.decrypt(part)
+    while not _uid_part_valid(out):
+        out = cipher.decrypt(out)
+    return out
+
+
+# Printable ASCII except backslash (the DICOM multi-value delimiter): 94 symbols.
+TEXT_ALPHABET = "".join(chr(i) for i in range(0x20, 0x7F) if chr(i) != "\\")
+
+
+def make_text_cipher(fp_key: str, fp_tweak: str):
+    """FF3 cipher over ``TEXT_ALPHABET``. ``withCustomAlphabet`` sets radix = len(alphabet);
+    assigning ``.alphabet`` on a radix-10 cipher does not (the old, non-reversible behaviour)."""
+    from ff3 import FF3Cipher
+
+    return FF3Cipher.withCustomAlphabet(fp_key, fp_tweak, TEXT_ALPHABET)
+
+
+def _chunk_tweak(fp_tweak: str, i: int) -> str:
+    # chunk 0 uses the configured tweak; later chunks get a derived 56-bit tweak
+    return fp_tweak if i == 0 else hashlib.sha256(f"{fp_tweak}{i}".encode()).hexdigest()[:14]
+
+
+def _text_chunks(value: str, max_len: int) -> list:
+    n = -(-len(value) // max_len)
+    size, extra = divmod(len(value), n)
+    out, pos = [], 0
+    for i in range(n):
+        step = size + (1 if i < extra else 0)
+        out.append(value[pos : pos + step])
+        pos += step
+    return out
+
+
+def _chunk_valid(chunk: str, i: int, n: int) -> bool:
+    # DICOM strips leading/trailing spaces of SH/LO values, so the full output must not have them
+    return not ((i == 0 and chunk.startswith(" ")) or (i == n - 1 and chunk.endswith(" ")))
+
+
+def _walk_text(cipher, value: str, fp_tweak: str, encrypt: bool) -> str:
+    step = cipher.encrypt_with_tweak if encrypt else cipher.decrypt_with_tweak
+    chunks = _text_chunks(value, cipher.maxLen)
+    n = len(chunks)
+    out = []
+    for i, chunk in enumerate(chunks):
+        tweak = _chunk_tweak(fp_tweak, i)
+        res = step(chunk, tweak)
+        while not _chunk_valid(res, i, n):
+            res = step(res, tweak)
+            if res == chunk:  # guard: cycle has no valid element
+                raise ValueError("cannot map text chunk to a value without edge spaces")
+        out.append(res)
+    return "".join(out)
+
+
+def encrypt_text(cipher, value: str, fp_tweak: str) -> str:
+    """Reversible format-preserving encryption of a short text value (PatientID, AccessionNumber).
+
+    ``cipher`` must come from ``make_text_cipher`` with the same ``fp_tweak``. Leading/trailing
+    spaces are stripped first (insignificant in DICOM); values of 5 characters or fewer become "".
+    Output has the same length, no edge spaces and only ``TEXT_ALPHABET`` characters. Values longer
+    than ``cipher.maxLen`` are split into near-equal chunks, each with its own tweak. Characters
+    outside the alphabet raise ``ValueError`` (fail closed).
+    """
+    value = str(value).strip(" ")
+    if len(value) <= 5:
+        return ""
+    bad = sorted(set(value) - set(TEXT_ALPHABET))
+    if bad:
+        raise ValueError(
+            f"value contains {len(bad)} character(s) outside the FF3 text alphabet "
+            f"(printable ASCII except backslash): {[hex(ord(ch)) for ch in bad]}"
+        )
+    return _walk_text(cipher, value, fp_tweak, encrypt=True)
+
+
+def decrypt_text(cipher, value: str, fp_tweak: str) -> str:
+    """Inverse of ``encrypt_text`` for values longer than 5 characters."""
+    return _walk_text(cipher, str(value), fp_tweak, encrypt=False)
+
+
+# Clinical Trial attributes that dicognito leaves in place (MIDI-B: 0% removed before this rule).
+# Actions follow DICOM PS3.15 Basic Profile, keeping the file valid: "dummy" for Type 1/1C
+# (value replaced), "empty" for Type 2 (zero length), "delete" for Type 3.
+# ClinicalTrialSponsorName (0012,0010) is kept on purpose (TCIA / MIDI-B retain it).
+CLINICAL_TRIAL_RULES = {
+    "ClinicalTrialProtocolID": "dummy",  # (0012,0020) Type 1
+    "ClinicalTrialProtocolName": "empty",  # (0012,0021) Type 2
+    "ClinicalTrialSiteID": "empty",  # (0012,0030) Type 2
+    "ClinicalTrialSiteName": "empty",  # (0012,0031) Type 2
+    "ClinicalTrialSubjectID": "dummy",  # (0012,0040) Type 1C, often equal to PatientID
+    "ClinicalTrialSubjectReadingID": "dummy",  # (0012,0042) Type 1C
+    "ClinicalTrialTimePointID": "empty",  # (0012,0050) Type 2
+    "ClinicalTrialTimePointDescription": "delete",  # (0012,0051) Type 3
+    "ClinicalTrialCoordinatingCenterName": "empty",  # (0012,0060) Type 2
+    "ClinicalTrialSeriesID": "delete",  # (0012,0071) Type 3
+    "ClinicalTrialSeriesDescription": "delete",  # (0012,0072) Type 3
+    "ClinicalTrialProtocolEthicsCommitteeName": "dummy",  # (0012,0081) Type 1C
+    "ClinicalTrialProtocolEthicsCommitteeApprovalNumber": "delete",  # (0012,0082) Type 3
+}
+DUMMY_VALUE = "REMOVED"
+
+
+def apply_removal_rules(ds: Dataset, rules: dict = CLINICAL_TRIAL_RULES, skip: tuple = ()) -> list:
+    """Apply dummy/empty/delete rules to top-level attributes; tags in ``skip`` are untouched.
+
+    Returns the keywords that were changed.
+    """
+    changed = []
+    for keyword, action in rules.items():
+        if keyword in skip or keyword not in ds:
+            continue
+        if action == "delete":
+            del ds[keyword]
+        elif action == "empty":
+            ds[keyword].value = ""
+        elif action == "dummy":
+            ds[keyword].value = DUMMY_VALUE
+        else:
+            raise ValueError(f"unknown removal action {action!r} for {keyword}")
+        changed.append(keyword)
+    return changed
+
+
+def dicognito_seed(fp_key: str, fp_tweak: str) -> str:
+    """Secret, deterministic seed for dicognito, derived from the FPE key.
+
+    dicognito derives every replacement (UIDs, names, IDs, addresses) and its single date offset
+    from the seed. Unseeded, each Anonymizer is random: the same UID or date gets a different
+    value in every file. A key-derived seed keeps them consistent across files, runs and workers,
+    while a public seed would let anyone rebuild the mapping from known originals.
+    """
+    msg = b"pixels/dicognito-seed/" + fp_tweak.encode()
+    return hmac.new(bytes.fromhex(fp_key), msg, hashlib.sha256).hexdigest()
+
+
 def anonymize_metadata(
     ds: Dataset, fp_key: str, fp_tweak: str, keep_tags: tuple, encrypt_tags: tuple
 ):
@@ -132,12 +311,16 @@ def anonymize_metadata(
         encrypt_tags (tuple): Tuple of DICOM tags to encrypt.
     Returns:
         Dataset: Anonymized DICOM dataset.
+
+    After dicognito, ``CLINICAL_TRIAL_RULES`` are applied (tags in keep_tags/encrypt_tags excluded).
     """
     import dicognito.anonymizer
     from ff3 import FF3Cipher
 
-    c = FF3Cipher(fp_key, fp_tweak)
-    anonymizer = dicognito.anonymizer.Anonymizer()
+    c = FF3Cipher(fp_key, fp_tweak)  # radix 10, UIDs only
+    text_cipher = make_text_cipher(fp_key, fp_tweak)
+    # seeded: replaced UIDs and the date shift are consistent across files (same key -> same values)
+    anonymizer = dicognito.anonymizer.Anonymizer(seed=dicognito_seed(fp_key, fp_tweak))
 
     keep_values = [copy.deepcopy(ds[element]) for element in keep_tags if element in ds]
     encrypted_values = []
@@ -145,19 +328,18 @@ def anonymize_metadata(
     for element in encrypt_tags:
         if element in ds:
             if "UID" in element:
-                c.alphabet = "0123456789"
                 ds[element].value = ".".join(
-                    [
-                        c.encrypt(element) if len(element) > 5 else element
-                        for element in ds[element].value.split(".")
-                    ]
+                    encrypt_uid_part(c, part) if len(part) > 5 else part
+                    for part in ds[element].value.split(".")
                 )
             else:
-                c.alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.,^_-"
-                ds[element].value = (
-                    c.encrypt(ds[element].value) if len(ds[element].value) > 5 else ""
-                )
+                value = ds[element].value
+                if isinstance(value, pydicom.multival.MultiValue):
+                    ds[element].value = [encrypt_text(text_cipher, v, fp_tweak) for v in value]
+                else:
+                    ds[element].value = encrypt_text(text_cipher, value, fp_tweak)
 
+        # outside the `if` on purpose: a missing encrypt tag raises KeyError (fail closed)
         encrypted_values.append(copy.deepcopy(ds[element]))
 
     anonymizer.anonymize(ds)
@@ -166,6 +348,8 @@ def anonymize_metadata(
         for values in encrypted_values + keep_values:
             dataset.add(values)
         ds.update(dataset)
+
+    apply_removal_rules(ds, CLINICAL_TRIAL_RULES, skip=tuple(keep_tags) + tuple(encrypt_tags))
 
 
 def remove_dbfs_prefix(path: str) -> str:
@@ -211,21 +395,72 @@ def dicom_to_8bitarray(path: str) -> np.ndarray:
         return None
 
 
-def dicom_to_array(path: str, dtype: str = "uint8") -> np.ndarray:
+def to_display_uint8(arr: np.ndarray, ds: Dataset) -> np.ndarray:
+    """Scale one decoded frame to 8-bit for display or VLM input.
+
+    Grayscale: modality LUT, then the DICOM window / VOI LUT if present, then 0.5-99.5 percentile
+    scaling (MONOCHROME1 is inverted). This avoids the value wrap-around of a plain
+    ``astype(uint8)`` on 12/16-bit data. Color (rows, cols, 3|4): returned as 8-bit RGB.
+    """
+    from pydicom.pixels import apply_modality_lut, apply_voi_lut
+
+    arr = np.asarray(arr)
+    if arr.ndim == 3 and arr.shape[-1] in (3, 4):
+        rgb = arr[..., :3]
+        if rgb.dtype == np.uint8:
+            return rgb
+        return (rgb.astype(np.float64) / max(float(rgb.max()), 1.0) * 255).astype(np.uint8)
+
+    data = arr.astype(np.float64)
+    try:
+        data = apply_modality_lut(data, ds)
+        if "WindowCenter" in ds or "VOILUTSequence" in ds:
+            data = apply_voi_lut(data, ds)
+    except Exception as e:  # fall back to percentile scaling of stored values
+        logger.debug(f"LUT not applied: {e}")
+    lo, hi = np.percentile(data, [0.5, 99.5])
+    if hi <= lo:
+        lo, hi = float(data.min()), float(data.max())
+        hi = hi if hi > lo else lo + 1
+    out = (np.clip((data - lo) / (hi - lo), 0, 1) * 255).astype(np.uint8)
+    if ds.get("PhotometricInterpretation", "") == "MONOCHROME1":
+        out = 255 - out
+    return out
+
+
+def dicom_to_array(
+    path: str, dtype: str = "uint8", frame_index: Optional[int] = None, scale: bool = True
+) -> np.ndarray:
     """Function to convert DICOM to numpy array of pixel data.
     Args:
         path (str): Path to input DICOM file
         dtype (str): Data type of the output array. Default is 'uint8'.
+        frame_index (int): Frame to decode (only that frame is decoded). If None, the first frame
+            of a multiframe file is used.
+        scale (bool): For uint8 output, window/level and scale to 8-bit (see ``to_display_uint8``)
+            instead of a plain dtype cast.
     Returns:
         np.NDArray: Numpy array of pixel data
     """
     #    from pydicom.pixel_data_handlers.util import apply_voi_lut
     from pydicom.pixels import apply_voi_lut
+    from pydicom.pixels import pixel_array as decode_pixels
 
     try:
         path = remove_dbfs_prefix(path)
-        ds = pydicom.dcmread(path)
-        pixel_array = check_pixel_data(ds)
+        if frame_index is None:
+            header = pydicom.dcmread(path, stop_before_pixels=True)
+            if int(header.get("NumberOfFrames", 1) or 1) > 1:
+                frame_index = 0
+        if frame_index is not None:
+            ds = pydicom.dcmread(path, stop_before_pixels=True)
+            pixel_array = decode_pixels(path, index=frame_index)
+        else:
+            ds = pydicom.dcmread(path)
+            pixel_array = check_pixel_data(ds)
+
+        if scale and str(dtype) == "uint8" and isinstance(pixel_array, np.ndarray):
+            return to_display_uint8(pixel_array, ds)
 
         if isinstance(pixel_array, np.ndarray) and "VOILUTSequence" in ds:
             data = apply_voi_lut(pixel_array, ds)
@@ -255,7 +490,10 @@ def array_to_image(
     max_width: int = 768,
     output_path: str = None,
     return_type: str = "str",
+    min_width: int = 0,
 ):
+    """Convert a pixel array to an image. ``min_width`` > 0 upscales narrower images (e.g. 256 px
+    MR/PET) so small burned-in text stays legible to a VLM."""
     from PIL import Image
 
     default_format = "JPEG"
@@ -263,6 +501,10 @@ def array_to_image(
     try:
         # Create an image from the pixel data
         image = Image.fromarray(px_array)
+
+        if min_width > 0 and image.width < min_width:
+            ratio = min_width / image.width
+            image = image.resize((min_width, max(1, round(image.height * ratio))), Image.LANCZOS)
 
         # Resize the image if max_width>0
         if max_width > 0:
@@ -323,6 +565,8 @@ def dicom_to_image(
     max_width: int = 768,
     output_path: str = None,
     return_type: str = "str",
+    frame_index: Optional[int] = None,
+    min_width: int = 0,
 ):
     """Function to convert DICOM to image. Save to file or return as binary or base64 string
     Args:
@@ -330,10 +574,12 @@ def dicom_to_image(
         max_width (int): Maximum width for the output image. If 0, no resizing is performed.
         output_path (str): Path where image will be saved. If None, image will not be saved.
         return_type (str): Type of the output image. Valid values are: binary, str. Default is 'str'.
+        frame_index (int): Frame of a multiframe file to render (default: first frame).
+        min_width (int): Upscale images narrower than this (0 = never upscale).
     """
     try:
-        px_array = dicom_to_array(path)
-        image = array_to_image(px_array, max_width, output_path, return_type)
+        px_array = dicom_to_array(path, frame_index=frame_index)
+        image = array_to_image(px_array, max_width, output_path, return_type, min_width=min_width)
         return image
     except Exception as e:
         logger.exception(

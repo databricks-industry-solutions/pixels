@@ -2,7 +2,6 @@ from dataclasses import dataclass, replace
 from typing import List, Optional
 
 import cv2
-import easyocr
 from pydicom import dcmread
 import matplotlib.pyplot as plt
 import numpy as np
@@ -218,6 +217,8 @@ def ocr_dcm(
         # Redactor to use the temporary directory with write permissions
         if num_frames > 1:
             image = image[frame_index]
+        import easyocr  # lazy: only the OCR redactor needs it (DicomPhiPipeline with redactor='vlm' does not)
+
         reader = easyocr.Reader(["en"], recognizer=False, gpu=gpu)
         try:
             horizontal_list, free_list = reader.detect(
@@ -341,7 +342,8 @@ class FilterTransformer(Transformer):
         self,
         inputCol: str = "path",
         outputCol: str = "filtered",
-        filter: str = "CASE WHEN size(response.content) > 1 THEN {self.inputCol} ELSE NULL END",
+        # > 0: one detected PHI entity is enough (the detector no longer splits a single entity into characters)
+        filter: str = "CASE WHEN size(response.content) > 0 THEN {self.inputCol} ELSE NULL END",
     ):
         super().__init__()
         self.inputCol = inputCol
