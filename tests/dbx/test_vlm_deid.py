@@ -369,6 +369,31 @@ class TestAnonymizerPixelModes:
     def test_metadata_mode_unchanged(self):
         assert self._make(anonym_mode="METADATA").anonym_mode not in ("COMPLETE", "IMAGE")
 
+    def test_image_mode_needs_no_key_but_header_modes_do(self):
+        from dbx.pixels.dicom.dicom_anonymizer_extractor import DicomAnonymizerExtractor
+
+        a = DicomAnonymizerExtractor(catalog=None, anonym_mode="IMAGE", anonymization_base_path="/tmp/anon/")
+        assert a.fp_key is None
+        for mode in ("COMPLETE", "METADATA"):
+            with pytest.raises(Exception, match="fp_key"):
+                DicomAnonymizerExtractor(catalog=None, anonym_mode=mode, anonymization_base_path="/tmp/anon/")
+
+    def test_catalog_none_needs_base_path(self):
+        from dbx.pixels.dicom.dicom_anonymizer_extractor import DicomAnonymizerExtractor
+
+        with pytest.raises(Exception, match="anonymization_base_path"):
+            DicomAnonymizerExtractor(catalog=None, anonym_mode="IMAGE")
+
+
+def test_detect_info_has_boxes_but_no_phi_text(tmp_path):
+    from dbx.pixels.dicom.dicom_vlm_redactor import detect_pixel_phi
+
+    src = _write_dicom(tmp_path / "a.dcm", TestKnownAnswerRedaction()._phantom(1)[0])
+    phi = [{"text": "DOE^JANE", "type": "name", "box": [30, 10, 40, 20], "frame": 0}]
+    _, info = detect_pixel_phi(src, _FakeExtractor(phi))
+    assert info["boxes"] == [{"frame": 0, "type": "name", "box": [30, 10, 40, 20]}]
+    assert "DOE" not in str(info)  # info goes to output columns: never the PHI text
+
 
 def test_localize_prompt_treats_initials_as_phi():
     # Measured on MIDI-B: with "ignore ... generic acronyms" the VLM flip-flopped or never reported

@@ -4,7 +4,7 @@ import re
 
 import pyspark.sql.types as t
 from pyspark.ml.pipeline import Transformer
-from pyspark.sql.functions import col, expr, lit, replace, udf
+from pyspark.sql.functions import col, expr, from_json, lit, replace, udf
 
 from dbx.pixels.dicom.dicom_utils import (
     anonymize_metadata,
@@ -26,7 +26,9 @@ class DicomAnonymizerExtractor(Transformer):
     Use encrypt_tags to specify which tags you want to encrypt and keep_tags to specify which tags you want to remain as is.
 
     Parameters:
-    - catalog: The catalog object containing configuration and utility methods.
+    - catalog: The catalog object containing configuration and utility methods. May be None for
+      inputs that are already listed (local /Volumes paths): then ``is_anon`` is False and
+      anonymization_base_path is required.
     - inputCol: The input column name containing the local paths to Dicom files.
     - outputCol: The output column name where the extracted metadata in JSON format will be stored.
     - basePath: The base path for accessing Dicom files.
@@ -42,7 +44,8 @@ class DicomAnonymizerExtractor(Transformer):
       de-identifies their header only, IMAGE copies them unchanged; ``has_pixel_data`` is False.
       Free text inside SR content items (e.g. TextValue) is not scrubbed by the header step.
       Pixel modes need a locally readable input path (e.g. /Volumes/...).
-    - fp_key: A format-preserving key used for encryption during the anonymization process.
+    - fp_key: A format-preserving key used for encryption during the anonymization process
+      (COMPLETE/METADATA only; IMAGE leaves the header unchanged and needs no key).
     - fp_tweak: A tweak string used for encryption during the anonymization process.
     - encrypt_tags: A tuple of Dicom tags to be encrypted during anonymization.
     - keep_tags: A tuple of Dicom tags to be retained during anonymization.
@@ -54,6 +57,10 @@ class DicomAnonymizerExtractor(Transformer):
     - pad_frac, pad_px: padding of the VLM boxes (fraction of the image size plus pixels).
     - vlm_host: workspace URL used by the workers for VLM calls (default: the driver's host).
 
+    Output columns in pixel modes: ``pixel_phi_boxes``, ``pixel_redacted``, ``has_pixel_data``,
+    ``vlm_tokens``, ``pixel_phi`` (frame, type and unpadded pixel box of each detected entity, no
+    PHI text) and ``vlm_frames`` (frame indices sent to the VLM).
+
     Methods:
     - check_input_type: Validates the input schema to ensure the input column is of StringType.
     - _transform: Transforms the input DataFrame by extracting and optionally anonymizing Dicom metadata.
@@ -61,6 +68,7 @@ class DicomAnonymizerExtractor(Transformer):
 
     ANONYMIZATION_MODES = ["COMPLETE", "METADATA", "IMAGE"]
     PIXEL_MODES = ("COMPLETE", "IMAGE")
+    PIXEL_PHI_SCHEMA = "array<struct<frame:int,type:string,box:array<int>>>"
 
     def __init__(
         self,
@@ -110,15 +118,18 @@ class DicomAnonymizerExtractor(Transformer):
 
         hex_pattern = r"^[0-9a-fA-F]+$"
 
-        if not re.match(hex_pattern, fp_key) or len(fp_key) * 4 not in [128, 192, 256]:
-            raise Exception("Invalid hex string for fp_key")
-        if not re.match(hex_pattern, fp_tweak) or len(fp_tweak) * 4 not in [64]:
-            raise Exception("Invalid hex string for fp_teak")
+        if anonym_mode in ("COMPLETE", "METADATA"):  # the header step encrypts with the key
+            if not re.match(hex_pattern, fp_key or "") or len(fp_key) * 4 not in [128, 192, 256]:
+                raise Exception("Invalid hex string for fp_key")
+            if not re.match(hex_pattern, fp_tweak or "") or len(fp_tweak) * 4 not in [64]:
+                raise Exception("Invalid hex string for fp_teak")
 
         if anonymization_base_path is not None:
             self.anonymization_base_path = anonymization_base_path
-        else:
+        elif catalog is not None:
             self.anonymization_base_path = catalog._anonymization_base_path
+        else:
+            raise Exception("anonymization_base_path is required when catalog is None")
 
         self.save_anonymized_dicom = save_anonymized_dicom
         self.useVariant = useVariant
@@ -212,6 +223,7 @@ class DicomAnonymizerExtractor(Transformer):
                         pixel.update(info)
                     elif pixel_mode:
                         pixel["phi_boxes"] = 0  # metadata-only object: no image, no VLM call
+                        pixel["boxes"], pixel["frames_analyzed"] = [], []
 
                     # 2. Header de-identified in memory
                     match anonym_mode:
@@ -266,6 +278,8 @@ class DicomAnonymizerExtractor(Transformer):
                     "has_pixel_data": str(pixel.get("has_pixel_data")).lower() if pixel_mode else None,
                     "vlm_tokens": json.dumps({k: pixel.get(k) for k in ("prompt_tokens", "completion_tokens")})
                     if pixel_mode else None,
+                    "pixel_phi": json.dumps(pixel.get("boxes")) if pixel_mode else None,  # boxes only
+                    "vlm_frames": json.dumps(pixel.get("frames_analyzed")) if pixel_mode else None,
                 }
             except Exception as err:
                 if written and os.path.exists(anonymized_file_path):
@@ -286,7 +300,7 @@ class DicomAnonymizerExtractor(Transformer):
 
         self.check_input_type(df.schema)
         df = (
-            df.withColumn("is_anon", lit(self.catalog.is_anon()))
+            df.withColumn("is_anon", lit(self.catalog.is_anon() if self.catalog is not None else False))
             .withColumn("anonym_res", dicom_meta_anonym_udf(col(self.inputCol), col("is_anon")))
             .withColumn("path", col("anonym_res.path"))
             .withColumn("local_path", replace(col("path"), lit("dbfs:"), lit("")))
@@ -301,6 +315,8 @@ class DicomAnonymizerExtractor(Transformer):
                 .withColumn("pixel_redacted", col("anonym_res.pixel_redacted") == lit("true"))
                 .withColumn("vlm_tokens", col("anonym_res.vlm_tokens"))
                 .withColumn("has_pixel_data", col("anonym_res.has_pixel_data") == lit("true"))
+                .withColumn("pixel_phi", from_json(col("anonym_res.pixel_phi"), self.PIXEL_PHI_SCHEMA))
+                .withColumn("vlm_frames", from_json(col("anonym_res.vlm_frames"), "array<int>"))
             )
         df = (
             df.drop("anonym_res")

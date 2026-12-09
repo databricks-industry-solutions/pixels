@@ -97,8 +97,9 @@ def detect_pixel_phi(path: str, extractor, max_width: int = 1024):
     not write a de-identified file for it).
 
     Returns:
-        (phi, info): phi entities with pixel boxes, and {"phi_boxes", "frames_analyzed",
-        "prompt_tokens", "completion_tokens"} (no PHI text).
+        (phi, info): phi entities with pixel boxes, and {"phi_boxes", "boxes", "frames_analyzed",
+        "prompt_tokens", "completion_tokens"}. ``boxes`` holds frame, type and pixel box of each
+        entity (unpadded): info never contains PHI text, so it is safe to store.
     """
     local = remove_dbfs_prefix(path)
     if "://" in local:
@@ -112,6 +113,7 @@ def detect_pixel_phi(path: str, extractor, max_width: int = 1024):
         raise RuntimeError(f"{unlocalized} pixel PHI item(s) reported without a box: manual review needed")
     return phi, {
         "phi_boxes": len(phi),
+        "boxes": [{"frame": e.get("frame"), "type": e.get("type"), "box": [int(v) for v in e["box"]]} for e in phi],
         "frames_analyzed": res.frames_analyzed or [],
         "prompt_tokens": res.prompt_tokens,
         "completion_tokens": res.completion_tokens,
