@@ -469,8 +469,10 @@ network call.
 - Bulkdata retrieval — `…/instances/{sop}/bulkdata/{tagPath}` returns the
   decoded bytes of one element (read from `meta` on the warehouse) as
   `application/octet-stream`, or `multipart/related` when the `Accept` header
-  asks for it. OHIF fetches these on demand (overlays, waveforms, encapsulated
-  PDFs) with `bulkDataURI.enabled` and `singlepart: "bulkdata"`
+  asks for it. OHIF fetches these on demand (ECG waveforms, encapsulated PDFs,
+  overlays outside group 6000) with `bulkDataURI.enabled` and
+  `singlepart: "bulkdata"`. Ingestion already drops Overlay Data (6000,3000)
+  and Pixel Data from `meta`
 - Instance retrieval — full DICOM Part-10 file, streamed, with
 `Content-Length` when available and `Cache-Control: private, max-age=3600`
 - Frame retrieval — `multipart/related` response, one part per frame:
