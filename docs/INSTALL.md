@@ -242,7 +242,7 @@ Expected: OHIF viewer loads the COVID lung CT in MONAI Label mode.
 curl -s "$APP_URL/api/monai/"
 ```
 
-Expected: JSON with `name`, `version`, `labels`, `models` from MONAI Label v0.8.5 (Vista3D, 132 segments). Validates the viewer-to-serving proxy end-to-end.
+Expected: JSON with `name`, `version`, `labels`, `models` from MONAI Label v0.8.6 (Vista3D, 132 segments). Validates the viewer-to-serving proxy end-to-end.
 
 ### 4. Gateway App (`pixels-dicomweb-gateway`)
 
@@ -263,7 +263,7 @@ curl -s "$HOST/serving-endpoints/pixels-monai-uc/invocations" \
   -d '{"dataframe_records": [{"input": {"action": "info"}}]}'
 ```
 
-Expected: MONAI Label v0.8.5, Vista3D, 132 anatomical segments, <1s response when warm.
+Expected: MONAI Label v0.8.6, Vista3D, 132 anatomical segments, <1s response when warm.
 
 ### 6. Model Serving — Inference
 

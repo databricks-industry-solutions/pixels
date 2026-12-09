@@ -330,7 +330,7 @@ curl -s "$HOST/serving-endpoints/pixels-monai-uc/invocations" \
   -d '{"dataframe_records": [{"input": {"action": "info"}}]}'
 ```
 
-Expected: MONAI Label v0.8.5, Vista3D model, 132 anatomical segments, <1s response.
+Expected: MONAI Label v0.8.6, Vista3D model, 132 anatomical segments, <1s response.
 
 #### 6. Model Serving — Inference
 

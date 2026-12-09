@@ -27,6 +27,7 @@ share/python-wheels/
 *.egg
 *.whl
 !models/monai/artifacts/*.whl
+models/monai/artifacts/vista3d/
 MANIFEST
 
 # PyInstaller
