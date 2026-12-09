@@ -473,6 +473,41 @@ def download_dcmqi_tools(app_dir):
               if f in dcmqi_tools:
                   shutil.copy(os.path.join(root, f), target)
 
+# Pinned VISTA3D bundle on NGC (MONAI hosting). The SHA-256 is the value NGC
+# publishes for the zip; the bundle itself is not signed.
+VISTA3D_BUNDLE_VERSION = "0.5.7"
+VISTA3D_BUNDLE_SHA256 = "4a18fc359dd3447e8a4c1d1e0e62c4ffd955806ce5cdf044de647ec6be6a5886"
+VISTA3D_BUNDLE_URL = (
+    "https://api.ngc.nvidia.com/v2/models/nvidia/monaihosting/vista3d/versions/"
+    f"{VISTA3D_BUNDLE_VERSION}/files/vista3d_v{VISTA3D_BUNDLE_VERSION}.zip"
+)
+
+
+def download_vista3d_weights(dest_dir):
+  """Download the pinned VISTA3D bundle, verify its SHA-256 and extract model.pt.
+
+  Returns the path of the extracted ``model.pt`` inside ``dest_dir``.
+  """
+  import shutil
+  import zipfile
+  from monai.apps.utils import download_url
+
+  os.makedirs(dest_dir, exist_ok=True)
+  model_path = os.path.join(dest_dir, "model.pt")
+  if os.path.exists(model_path):
+      return model_path
+
+  with tempfile.TemporaryDirectory() as tmp:
+      zip_path = os.path.join(tmp, f"vista3d_v{VISTA3D_BUNDLE_VERSION}.zip")
+      # download_url raises if the file does not match the expected hash
+      download_url(url=VISTA3D_BUNDLE_URL, filepath=zip_path,
+                   hash_val=VISTA3D_BUNDLE_SHA256, hash_type="sha256")
+      with zipfile.ZipFile(zip_path) as zf, zf.open("vista3d/models/model.pt") as src, \
+              open(model_path, "wb") as dst:
+          shutil.copyfileobj(src, dst)
+  return model_path
+
+
 def create_token_from_service_principal(host, scope, sp_app_id, sp_secret):
     import requests
 

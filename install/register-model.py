@@ -75,9 +75,9 @@ with tarfile.open(_vista3d_tar, "r:gz") as tar:
 print(f"Extracted vista3d model artifacts to {_model_dir}")
 
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-r", f"{_model_dir}/vista3d/requirements.txt"])
-subprocess.check_call([sys.executable, "-m", "pip", "install", f"{_model_dir}/artifacts/monailabel-0.8.5-py3-none-any.whl", "--no-deps"])
-subprocess.check_call([sys.executable, "-m", "pip", "install", "torch==2.5.1", "torchvision==0.20.1", "torchaudio==2.5.1", "--index-url", "https://download.pytorch.org/whl/cpu"])
-subprocess.check_call([sys.executable, "-m", "pip", "install", "monai==1.5.2", "pytorch-ignite", "--no-deps"])
+subprocess.check_call([sys.executable, "-m", "pip", "install", f"{_model_dir}/artifacts/monailabel-0.8.6-py3-none-any.whl", "--no-deps"])
+subprocess.check_call([sys.executable, "-m", "pip", "install", "torch==2.10.0", "torchvision==0.25.0", "torchaudio==2.10.0", "--index-url", "https://download.pytorch.org/whl/cpu"])
+subprocess.check_call([sys.executable, "-m", "pip", "install", "monai==1.6.2", "pytorch-ignite", "--no-deps"])
 
 # COMMAND ----------
 
@@ -290,6 +290,16 @@ except Exception as e:
 
 # COMMAND ----------
 
+# DBTITLE 1,Download VISTA3D Weights (pinned, SHA-256 verified)
+# The weights are logged with the model so they are stored in Unity Catalog and
+# the serving endpoint does not download them at container start.
+from common.utils import VISTA3D_BUNDLE_VERSION, download_vista3d_weights
+
+vista3d_weights = download_vista3d_weights("./artifacts/vista3d")
+print(f"VISTA3D v{VISTA3D_BUNDLE_VERSION} weights: {vista3d_weights}")
+
+# COMMAND ----------
+
 # DBTITLE 1,Log and Register Model
 import mlflow
 from mlflow import MlflowClient
@@ -304,8 +314,9 @@ with mlflow.start_run():
         input_example=input_examples[4],
         code_paths=["./vista3d", "./common", "./lib"],
         artifacts={
-            "monailabel-0.8.5": "./artifacts/monailabel-0.8.5-py3-none-any.whl",
+            "monailabel-0.8.6": "./artifacts/monailabel-0.8.6-py3-none-any.whl",
             "itkimage2segimage": "./artifacts/itkimage2segimage",
+            "vista3d_model": vista3d_weights,
         },
     )
 
@@ -323,5 +334,6 @@ mc.update_model_version(
 # Store the tree hash so future runs can skip registration when unchanged
 if tree_hash:
     mc.set_model_version_tag(model_uc_name, latest_model.version, "model_tree_hash", tree_hash)
+mc.set_model_version_tag(model_uc_name, latest_model.version, "vista3d_bundle_version", VISTA3D_BUNDLE_VERSION)
 
 dbutils.notebook.exit(f"SUCCESS: registered version {latest_model.version} with champion alias (hash={tree_hash[:12] if tree_hash else 'n/a'})")
