@@ -7,7 +7,6 @@ import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 
-import cv2
 import numpy as np
 import pydicom
 from pydicom.dataset import FileDataset

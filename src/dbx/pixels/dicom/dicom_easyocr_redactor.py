@@ -1,7 +1,6 @@
 from dataclasses import dataclass, replace
 from typing import List, Optional
 
-import cv2
 from pydicom import dcmread
 import matplotlib.pyplot as plt
 import numpy as np
@@ -89,6 +88,8 @@ def fill_bounding_boxes(image_array: np.ndarray, horizontal_list: List) -> np.nd
     """
     # See documentation of what detect returns
     # https://www.jaided.ai/easyocr/documentation/
+    import cv2
+
     try:
         for bbox in horizontal_list:
             x_min, x_max, y_min, y_max = bbox
