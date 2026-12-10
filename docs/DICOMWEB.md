@@ -251,9 +251,10 @@ attribute filters via `utils/queries.py`.
 
 | Method | Path                                                                               | Description                                                           |
 | ------ | ---------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| `GET`  | `/api/dicomweb/studies/{study}/series/{series}/metadata`                           | Streaming JSON metadata (Arrow → JSON, no parse/serialize round-trip) |
+| `GET`  | `/api/dicomweb/studies/{study}/series/{series}/metadata`                           | Streaming JSON metadata (oversized binary values as `BulkDataURI`)    |
 | `GET`  | `/api/dicomweb/studies/{study}/series/{series}/instances/{sop}`                    | Full DICOM file stream from Volumes                                   |
 | `GET`  | `/api/dicomweb/studies/{study}/series/{series}/instances/{sop}/frames/{frameList}` | Streaming multipart/related frame response                            |
+| `GET`  | `/api/dicomweb/studies/{study}/series/{series}/instances/{sop}/bulkdata/{tagPath}` | Bytes of one element referenced by a `BulkDataURI`                    |
 
 
 Frame retrieval uses the 3-tier BOT cache (see §6). Each frame is yielded to
@@ -331,10 +332,11 @@ See §7 for the detailed dual-path design.
 | `PIXELS_PREFETCH_MAX_MEMORY_MB` | —                                                     | Hard cap on prefetch buffer in MB                                                  |
 | `PIXELS_PREFETCH_MAX_FILE_MB`   | `512`                                                 | Skip prefetching files larger than this                                            |
 | `PIXELS_FRAME_CACHE_DIR`        | `/tmp/pixels_frame_cache`                             | Directory for on-disk frame cache                                                  |
-| `PIXELS_FRAME_CACHE_MAX_GB`     | `50`                                                  | Max size of on-disk frame cache                                                    |
+| `PIXELS_FRAME_CACHE_MAX_GB`     | `5`                                                   | Max size of on-disk frame cache (oldest files evicted; counts as page cache)       |
+| `PIXELS_STREAM_STATES_MAX`      | `256`                                                 | Completed progressive-stream states kept per worker                                |
 | `DICOMWEB_MAX_CONNECTIONS`      | `200`                                                 | Max concurrent outbound HTTP connections to Volumes                                |
 | `DICOMWEB_MAX_KEEPALIVE`        | `100`                                                 | Max keepalive connections                                                          |
-| `DICOMWEB_METRICS_INTERVAL`     | `1`                                                   | Seconds between metrics snapshots                                                  |
+| `DICOMWEB_METRICS_INTERVAL`     | `5`                                                   | Seconds between metrics snapshots                                                  |
 
 
 ---
@@ -452,8 +454,30 @@ network call.
 
 ### WADO-RS (Web Access to DICOM Objects by RESTful Services)
 
-- Series metadata — streamed directly from Arrow result without JSON
-parse/serialize round-trip
+- Series / study metadata — streamed as a JSON array in batched chunks.
+  Ingestion stores binary elements (OB/OW/UN/…) inline as base64, so vendor
+  private blobs can make one instance tens of MB. The warehouse query replaces
+  top-level `InlineBinary` values larger than `PIXELS_METADATA_INLINE_BINARY_MAX`
+  characters with `{"vr": …, "BulkDataURI": …}` before they reach the gateway;
+  the gateway then removes non-DICOM keys and rewrites any remaining oversized
+  `InlineBinary` inside sequences the same way, with a tag path such as
+  `bulkdata/54000100/0/54001010`. The URI is relative to the request URL:
+  `instances/{sop}/bulkdata/{tag}` in series metadata and
+  `series/{series}/instances/{sop}/bulkdata/{tag}` in study metadata. Values
+  stay inline when the instance's SOP Instance UID (or, for study metadata,
+  Series Instance UID) is not a plain DICOM UID (digits and dots, at most 64
+  characters), so file contents can never alter the JSON or the URI. Palette
+  colour LUT data (0028,1201–1204 and 0028,1221–1223) always stays inline,
+  because cornerstone does not resolve a `BulkDataURI` for it. If the warehouse
+  cannot parse an instance's `meta`, the raw value is returned so the instance
+  is never dropped
+- Bulkdata retrieval — `…/instances/{sop}/bulkdata/{tagPath}` returns the
+  decoded bytes of one element (read from `meta` on the warehouse) as
+  `application/octet-stream`, or `multipart/related` when the `Accept` header
+  asks for it. OHIF fetches these on demand (ECG waveforms, encapsulated PDFs,
+  overlays outside group 6000) with `bulkDataURI.enabled` and
+  `singlepart: "bulkdata"`. Ingestion already drops Overlay Data (6000,3000)
+  and Pixel Data from `meta`
 - Instance retrieval — full DICOM Part-10 file, streamed, with
 `Content-Length` when available and `Cache-Control: private, max-age=3600`
 - Frame retrieval — `multipart/related` response, one part per frame:
@@ -910,13 +934,17 @@ downsampling to ≤ `max_points` (default 300) for lean responses.
 | `PIXELS_PREFETCH_MAX_MEMORY_MB`       | No             | —                         | Hard RAM cap                                                  |
 | `PIXELS_PREFETCH_MAX_FILE_MB`         | No             | `512`                     | Per-file prefetch cap                                         |
 | `PIXELS_FRAME_CACHE_DIR`              | No             | `/tmp/pixels_frame_cache` | Disk cache dir                                                |
-| `PIXELS_FRAME_CACHE_MAX_GB`           | No             | `50`                      | Disk cache cap                                                |
+| `PIXELS_FRAME_CACHE_MAX_GB`           | No             | `5`                       | Disk cache cap (enforced, oldest files evicted)               |
+| `PIXELS_STREAM_STATES_MAX`            | No             | `256`                     | Completed stream states kept per worker                       |
 | `DICOMWEB_MAX_CONNECTIONS`            | No             | `200`                     | Volumes connection pool                                       |
 | `DICOMWEB_MAX_KEEPALIVE`              | No             | `100`                     | Volumes keepalive pool                                        |
-| `DICOMWEB_METRICS_INTERVAL`           | No             | `1`                       | Metrics push interval (s)                                     |
+| `DICOMWEB_METRICS_INTERVAL`           | No             | `5`                       | Metrics push interval (s)                                     |
 | `DICOMWEB_ANYIO_THREAD_TOKENS`        | No             | `128`                     | AnyIO thread limiter for sync workloads                       |
 | `DICOMWEB_ENABLE_WADO_SERIES_PRIMING` | No             | `false`                   | Enable opportunistic series-level pre-priming                 |
 | `PIXELS_QIDO_MAX_LIMIT`               | No             | `1000`                    | Hard cap on QIDO-RS study-search rows (applies even when `?limit` is omitted)  |
+| `PIXELS_METADATA_INLINE_BINARY_MAX`   | No             | `4096`                    | WADO-RS metadata: `InlineBinary` values larger than this (chars) become `BulkDataURI` references |
+| `MALLOC_ARENA_MAX`                    | No             | `2`                       | glibc malloc arenas per worker; keeps RSS from staying high after frame bursts |
+| `PIXELS_FRAME_GZIP_LEVEL`             | No             | `1`                       | gzip level for frames with native (uncompressed) transfer syntax when the client accepts gzip; `0` disables |
 | `PIXELS_WADO_PREFETCH_WAIT_S`         | No             | `0.05`                    | Max wait to consume prefetched bytes before fallback          |
 | `PIXELS_BACKGROUND_POOL_WORKERS`      | No             | `16`                      | Worker count for background frame reads                       |
 | `PIXELS_FILES_POOL_CONNECTIONS`       | No             | `20`                      | Requests adapter pooled host entries                          |

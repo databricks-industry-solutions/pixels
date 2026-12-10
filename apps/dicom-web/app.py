@@ -36,12 +36,13 @@ if _OHIF_DIR.startswith("/Volumes/"):
     _local_ohif = "/tmp/ohif"
     _stamp_file = "/tmp/ohif.archive-stamp"
     _archive_path = _OHIF_DIR.rstrip("/") + ".tar.gz"
-    _w = WorkspaceClient()
+    _w = None
 
     # /tmp survives redeploys while the app compute keeps running, so compare
     # the archive's size + mtime with the stamp from the last extraction and
     # re-extract when a new OHIF build has been uploaded.
     try:
+        _w = WorkspaceClient()
         _meta = _w.files.get_metadata(_archive_path)
         _stamp = f"{_meta.content_length}:{_meta.last_modified}"
     except Exception as _exc:
@@ -58,7 +59,7 @@ if _OHIF_DIR.startswith("/Volumes/"):
     _stale = _stamp is not None and _current != _stamp
     if _stale or not os.path.isdir(_local_ohif):
         logger.info("Downloading OHIF from %s ...", _archive_path)
-        _resp = _w.files.download(_archive_path)
+        _resp = (_w or WorkspaceClient()).files.download(_archive_path)
         with open("/tmp/ohif.tar.gz", "wb") as _f:
             shutil.copyfileobj(_resp.contents, _f)
         shutil.rmtree(_local_ohif, ignore_errors=True)

@@ -4,6 +4,7 @@ WADO-RS / WADO-URI / Path-resolution / Prime handlers.
 * GET  /api/dicomweb/studies/{study}/series/{series}/metadata
 * GET  /api/dicomweb/studies/{study}/series/{series}/instances/{instance}
 * GET  /api/dicomweb/studies/{…}/instances/{instance}/frames/{frameList}
+* GET  /api/dicomweb/studies/{…}/instances/{instance}/bulkdata/{tagPath}
 * GET  /api/dicomweb/wado?requestType=WADO&studyUID=…&objectUID=…
 * POST /api/dicomweb/resolve_paths
 * POST /api/dicomweb/prime
@@ -11,8 +12,11 @@ WADO-RS / WADO-URI / Path-resolution / Prime handlers.
 
 import concurrent.futures
 import json
+import os
 import time
 import uuid
+import zlib
+from collections.abc import Iterable, Iterator
 
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
@@ -30,6 +34,52 @@ from ._common import get_dicomweb_wrapper, lb_utils
 
 logger = LoggerProvider("DICOMweb.WADO")
 
+# Native (uncompressed) pixel data compresses ~2.5x with gzip level 1 at a few
+# ms per MB, which matters for large raw frames (e.g. ultrasound cine).
+# Encapsulated syntaxes (JPEG, J2K, HTJ2K, …) are already compressed and are
+# sent as-is.  ``PIXELS_FRAME_GZIP_LEVEL=0`` disables frame compression.
+_UNCOMPRESSED_TRANSFER_SYNTAXES = frozenset(
+    {
+        "1.2.840.10008.1.2",  # Implicit VR Little Endian
+        "1.2.840.10008.1.2.1",  # Explicit VR Little Endian
+        "1.2.840.10008.1.2.2",  # Explicit VR Big Endian
+    }
+)
+try:
+    _FRAME_GZIP_LEVEL = min(9, max(0, int(os.getenv("PIXELS_FRAME_GZIP_LEVEL", "1"))))
+except ValueError:
+    _FRAME_GZIP_LEVEL = 1
+
+
+def _accepts_gzip(request: Request) -> bool:
+    """True if ``Accept-Encoding`` allows gzip with q > 0.
+
+    An explicit ``gzip`` entry takes precedence over the ``*`` wildcard.
+    """
+    qvalues: dict[str, float] = {}
+    for coding in request.headers.get("accept-encoding", "").lower().split(","):
+        name, _, params = coding.partition(";")
+        q = 1.0
+        for param in params.split(";"):
+            key, _, value = param.partition("=")
+            if key.strip() == "q":
+                try:
+                    q = float(value)
+                except ValueError:
+                    q = 0.0
+        qvalues[name.strip()] = q
+    return qvalues.get("gzip", qvalues.get("*", 0.0)) > 0
+
+
+def _gzip_stream(chunks: Iterable[bytes], level: int) -> Iterator[bytes]:
+    """Gzip *chunks* incrementally, yielding compressed output as it is produced."""
+    compressor = zlib.compressobj(level, zlib.DEFLATED, 31)
+    for chunk in chunks:
+        out = compressor.compress(chunk)
+        if out:
+            yield out
+    yield compressor.flush()
+
 
 # ---------------------------------------------------------------------------
 # WADO-RS handlers
@@ -42,8 +92,9 @@ def dicomweb_wado_series_metadata(
 ) -> StreamingResponse:
     """GET /api/dicomweb/studies/{study}/series/{series}/metadata
 
-    Streams the JSON array directly from Arrow batches — the ``meta``
-    column is already valid JSON so no parse/serialize round-trip is needed.
+    Streams the JSON array from Arrow batches.  Each ``meta`` is slimmed on
+    the warehouse and filtered per instance (``filter_dicom_json``), with
+    oversized binary values replaced by ``BulkDataURI`` references.
     """
     logger.debug(
         "WADO_METADATA req_id=%s study=%s series=%s",
@@ -125,6 +176,56 @@ def dicomweb_wado_instance(
 
 
 @timing_decorator
+def dicomweb_wado_bulkdata(
+    request: Request,
+    study_instance_uid: str,
+    series_instance_uid: str,
+    sop_instance_uid: str,
+    tag_path: str,
+) -> Response:
+    """GET /api/dicomweb/studies/{study}/series/{series}/instances/{instance}/bulkdata/{tagPath}
+
+    Returns the bytes of one oversized element that the metadata routes
+    replaced with a ``BulkDataURI``.  Single part ``application/octet-stream``
+    by default (what OHIF requests with ``singlepart: bulkdata``), or
+    ``multipart/related`` when the ``Accept`` header asks for it.
+    """
+    try:
+        wrapper = get_dicomweb_wrapper(request)
+        data = wrapper.retrieve_bulkdata(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            tag_path,
+        )
+    except Exception:
+        logger.error(
+            "WADO_BULKDATA_FAIL req_id=%s study=%s series=%s instance=%s tag_path=%s",
+            current_request_id(),
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            tag_path,
+            exc_info=True,
+        )
+        raise
+    headers = {"Cache-Control": "private, max-age=3600"}
+    if "multipart/related" in request.headers.get("accept", "").lower():
+        boundary = f"BOUNDARY_{uuid.uuid4()}"
+        body = (
+            f"--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n".encode()
+            + data
+            + f"\r\n--{boundary}--\r\n".encode()
+        )
+        return Response(
+            content=body,
+            media_type=f"multipart/related; type=application/octet-stream; boundary={boundary}",
+            headers=headers,
+        )
+    return Response(content=data, media_type="application/octet-stream", headers=headers)
+
+
+@timing_decorator
 def dicomweb_wado_instance_frames(
     request: Request,
     study_instance_uid: str,
@@ -180,10 +281,21 @@ def dicomweb_wado_instance_frames(
                 yield part_header.encode() + frame_data + b"\r\n"
             yield f"--{boundary}--\r\n".encode()
 
+        body = multipart_generator()
+        headers = {"Cache-Control": "private, max-age=3600"}
+        if (
+            _FRAME_GZIP_LEVEL
+            and transfer_syntax_uid in _UNCOMPRESSED_TRANSFER_SYNTAXES
+            and _accepts_gzip(request)
+        ):
+            body = _gzip_stream(body, _FRAME_GZIP_LEVEL)
+            headers["Content-Encoding"] = "gzip"
+            headers["Vary"] = "Accept-Encoding"
+
         return StreamingResponse(
-            iterate_in_threadpool(multipart_generator()),
+            iterate_in_threadpool(body),
             media_type=f"multipart/related; type={mime_type}; boundary={boundary}",
-            headers={"Cache-Control": "private, max-age=3600"},
+            headers=headers,
         )
     except Exception:
         logger.error(

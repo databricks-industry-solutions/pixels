@@ -22,6 +22,7 @@ from ._wado import (
     dicomweb_prime_series,
     dicomweb_resolve_frame_ranges,
     dicomweb_resolve_paths,
+    dicomweb_wado_bulkdata,
     dicomweb_wado_instance,
     dicomweb_wado_instance_frames,
     dicomweb_wado_series_metadata,
@@ -38,6 +39,7 @@ __all__ = [
     # WADO-RS / WADO-URI
     "dicomweb_wado_series_metadata",
     "dicomweb_wado_study_metadata",
+    "dicomweb_wado_bulkdata",
     "dicomweb_wado_instance",
     "dicomweb_wado_instance_frames",
     "dicomweb_wado_uri",
