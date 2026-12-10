@@ -20,6 +20,7 @@ import os
 import re
 
 import httpx
+import requests
 from fastapi import FastAPI, HTTPException
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
@@ -31,8 +32,10 @@ from dbx.pixels.common.config import (
     MONAI_TRACKING,
     cfg,
     get_monai_endpoint,
+    get_nvreasonct_endpoint,
     get_pixels_table,
     get_seg_dest_dir,
+    get_vlm_model,
     get_warehouse_id,
     log,
     ohif_path,
@@ -41,6 +44,17 @@ from dbx.pixels.common.config import (
 from dbx.pixels.common.middleware import DBStaticFiles
 from dbx.pixels.common.pages import config_page
 from dbx.pixels.common.redaction_utils import insert_redaction_job
+from dbx.pixels.common.vlm_utils import (
+    NVREASONCT_TIMEOUT_S,
+    QUICK_PROMPTS,
+    SINGLE_IMAGE_NOTE,
+    call_nvreasonct,
+    format_nvreasonct_report,
+    list_vlm_models,
+    nvreasonct_region,
+    nvreasonct_starting_s,
+    nvreasonct_status,
+)
 from dbx.pixels.prompt import get_prompt
 from dbx.pixels.utils import call_llm_serving_endpoint
 
@@ -504,7 +518,28 @@ def register_redaction_routes(app: FastAPI):
 
 
 def register_vlm_routes(app: FastAPI):
-    """Vision Language Model analysis endpoint."""
+    """Vision Language Model analysis endpoints.
+
+    ``GET /vlm/models`` lists the models the analyzer offers. ``POST /vlm/analyze`` runs
+    the selected one: NV-Reason-CT on the full CT series (by ``seriesInstanceUID``), or a
+    2D vision-language model on the viewport screenshot. Only listed models (plus any in
+    ``VLM_ALLOWED_MODELS``) are accepted. Older UIs that send a hard-coded model id get
+    automatic routing: CT volumes to NV-Reason-CT, everything else to the 2D model.
+    """
+
+    @app.get("/vlm/models", response_class=JSONResponse, tags=["VLM"])
+    async def vlm_models():
+        return JSONResponse(content=list_vlm_models())
+
+    @app.post("/vlm/warmup", response_class=JSONResponse, tags=["VLM"])
+    async def vlm_warmup(request: Request):
+        """Wake a model that scales to zero; ``{"status": "ready" | "starting"}``."""
+        body = await request.json()
+        endpoint = get_nvreasonct_endpoint()
+        if not endpoint or body.get("model") != endpoint:
+            return JSONResponse(content={"status": "ready"})
+        status = await run_in_threadpool(lambda: nvreasonct_status(endpoint))
+        return JSONResponse(content={"status": status})
 
     @app.post("/vlm/analyze", response_class=JSONResponse, tags=["VLM"])
     async def vlm_analyze(request: Request):
@@ -512,17 +547,87 @@ def register_vlm_routes(app: FastAPI):
 
         base64_image = body.get("image")
         prompt = body.get("prompt")
-        metadata = json.dumps(body.get("metadata"))
+        raw_metadata = body.get("metadata") or {}
+        metadata = json.dumps(raw_metadata)
         max_tokens = body.get("max_tokens", 1000)
         temperature = body.get("temperature", 0.7)
-        model = body.get("model", "databricks-claude-sonnet-4-5")
         # The bundled OHIF UI hardcodes databricks-claude-sonnet-4, which is deprecated
-        # on many workspaces. Remap known-deprecated Claude FMAPI ids to a supported one.
+        # on many workspaces. Remap known-deprecated Claude FMAPI ids to the configured
+        # 2D model (VLM_MODEL), so the hardcoded UI value keeps working.
         _DEPRECATED = {
-            "databricks-claude-sonnet-4": "databricks-claude-sonnet-4-5",
-            "databricks-claude-3-7-sonnet": "databricks-claude-sonnet-4-5",
+            "databricks-claude-sonnet-4": get_vlm_model(),
+            "databricks-claude-3-7-sonnet": get_vlm_model(),
         }
-        model = _DEPRECATED.get(model, model)
+        requested = body.get("model") or ""
+        show_reasoning = bool(body.get("show_reasoning"))
+        nvreasonct_endpoint = get_nvreasonct_endpoint()
+        legacy = not requested or requested in _DEPRECATED  # older UI without a model choice
+        allowed = {m["id"] for m in list_vlm_models()} | {
+            m.strip() for m in os.environ.get("VLM_ALLOWED_MODELS", "").split(",") if m.strip()
+        }
+        if not legacy and requested not in allowed:
+            raise HTTPException(status_code=400, detail=f"Model '{requested}' is not available")
+        model = get_vlm_model() if legacy or requested == nvreasonct_endpoint else requested
+
+        note = ""
+        series_uid = raw_metadata.get("seriesInstanceUID")
+        is_ct = str(raw_metadata.get("modality", "")).upper() == "CT"
+        wants_nvreasonct = bool(nvreasonct_endpoint) and (
+            legacy or requested == nvreasonct_endpoint
+        )
+        if wants_nvreasonct and series_uid and is_ct:
+            region = nvreasonct_region(raw_metadata)
+            pixels_table = get_pixels_table(request)
+            study_uid = raw_metadata.get("studyInstanceUID")
+            report_prompt = None if (prompt or "").strip() in QUICK_PROMPTS else prompt
+            log(
+                f"VLM analyze -> {nvreasonct_endpoint} series={series_uid} study={study_uid} "
+                f"region={region} report_prompt={report_prompt is None}",
+                request,
+            )
+            # A quick info request first: a cold endpoint would hold the report request
+            # for minutes, so answer right away and keep waking it in the background.
+            status = await run_in_threadpool(lambda: nvreasonct_status(nvreasonct_endpoint))
+            if status == "starting":
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        f"NV-Reason-CT is not answering yet (waiting {nvreasonct_starting_s():.0f} s "
+                        "so far). It scales to zero when idle and takes about 4 minutes to start, or "
+                        "it may be busy with another request. Try again shortly, or use "
+                        f"{get_vlm_model()} for a 2D analysis of the current view."
+                    ),
+                )
+            try:
+                result = await run_in_threadpool(
+                    lambda: call_nvreasonct(
+                        nvreasonct_endpoint,
+                        series_uid,
+                        report_prompt,
+                        region,
+                        max_tokens,
+                        pixels_table,
+                        study_uid,
+                    )
+                )
+                return JSONResponse(
+                    content=format_nvreasonct_report(result, raw_metadata, show_reasoning)
+                )
+            except requests.Timeout:
+                raise HTTPException(
+                    status_code=504,
+                    detail=(
+                        f"NV-Reason-CT did not answer within {NVREASONCT_TIMEOUT_S} s. If it was "
+                        "idle it is probably still starting (about 4 minutes); try again shortly."
+                    ),
+                )
+            except Exception as e:
+                if "INSUFFICIENT_SLICES" not in str(e):
+                    raise HTTPException(status_code=502, detail=f"NV-Reason-CT failed: {e}")
+                log(f"VLM analyze: {series_uid} is not a 3D volume, using {model}", request)
+                note = SINGLE_IMAGE_NOTE
+        elif requested and requested == nvreasonct_endpoint:
+            raise HTTPException(status_code=400, detail="NV-Reason-CT needs a CT series")
 
         system_prompt = get_prompt("vlm_ohif", "vlm_analyzer")
 
@@ -544,7 +649,8 @@ def register_vlm_routes(app: FastAPI):
             )
         )
 
-        return JSONResponse(content=analysis_result["choices"][0]["message"]["content"])
+        content = analysis_result["choices"][0]["message"]["content"]
+        return JSONResponse(content=note + content if note else content)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
