@@ -78,20 +78,26 @@ _METADATA_INSTANCES_PER_CHUNK = 64
 
 
 def _stream_metadata_array(
-    first_row: list[Any], row_stream: Iterator[list[Any]], label: str
+    first_row: list[Any],
+    row_stream: Iterator[list[Any]],
+    label: str,
+    relative_to: str = "series",
 ) -> Iterator[str]:
     """Yield a JSON array of filtered ``meta`` objects in batched chunks.
+
+    *relative_to* (``"series"`` or ``"study"``) is the level of the metadata
+    request, which BulkDataURIs are relative to.
 
     Closes *row_stream* on exit so an aborted response releases the cursor
     immediately instead of at garbage collection.
     """
     count = 1
-    parts = ["[\n", filter_dicom_json(first_row[0], METADATA_INLINE_BINARY_MAX)]
+    parts = ["[\n", filter_dicom_json(first_row[0], METADATA_INLINE_BINARY_MAX, relative_to)]
     try:
         for row in row_stream:
             if row and row[0]:
                 parts.append(",\n")
-                parts.append(filter_dicom_json(row[0], METADATA_INLINE_BINARY_MAX))
+                parts.append(filter_dicom_json(row[0], METADATA_INLINE_BINARY_MAX, relative_to))
                 count += 1
                 if count % _METADATA_INSTANCES_PER_CHUNK == 0:
                     yield "".join(parts)
@@ -602,7 +608,7 @@ class DICOMwebDatabricksWrapper:
             row_stream.close()
             raise HTTPException(status_code=404, detail="Study not found or no instances")
 
-        return _stream_metadata_array(first_row, row_stream, "study metadata")
+        return _stream_metadata_array(first_row, row_stream, "study metadata", "study")
 
     @timing_decorator
     def retrieve_bulkdata(

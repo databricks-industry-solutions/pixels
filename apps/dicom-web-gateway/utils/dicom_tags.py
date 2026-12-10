@@ -214,7 +214,28 @@ def _inline_to_bulkdata(tag: str, element: Any, max_len: int, uri_prefix: str) -
     return element
 
 
-def filter_dicom_json(raw_json: str, inline_binary_max: int | None = None) -> str:
+# UIDs that may be written into a BulkDataURI.  DICOM UIDs are digits and
+# dots (PS3.5 9.1); anything else (``"``, ``/``, ``?``, ``#``, ``..``) could
+# break the JSON or change how the URI resolves, so such instances keep their
+# values inline.  Shared with the warehouse-side rewrite in ``queries``.
+BULKDATA_UID_PATTERN = r"^[0-9.]{1,64}$"
+_BULKDATA_UID_RE = re.compile(BULKDATA_UID_PATTERN)
+
+
+def _first_uid(obj: Dict[str, Any], tag: str) -> str | None:
+    """Return the first value of UID element *tag* if it is safe for a URI."""
+    value = (obj.get(tag) or {}).get("Value") or [None]
+    uid = value[0]
+    if isinstance(uid, str) and _BULKDATA_UID_RE.match(uid):
+        return uid
+    return None
+
+
+def filter_dicom_json(
+    raw_json: str,
+    inline_binary_max: int | None = None,
+    relative_to: str = "series",
+) -> str:
     """Strip non-DICOM keys from a raw JSON metadata object.
 
     The ``meta`` VARIANT column may contain extra fields injected by the
@@ -224,17 +245,25 @@ def filter_dicom_json(raw_json: str, inline_binary_max: int | None = None) -> st
 
     Only keys matching the 8-hex-character DICOM tag format are kept.  When
     *inline_binary_max* is set, ``InlineBinary`` values longer than it are
-    replaced at any depth by a ``BulkDataURI``
-    (``instances/{sop}/bulkdata/{tag path}``, relative to the series) served
-    by the WADO-RS bulkdata route.  Instances without a SOP Instance UID keep
-    their values inline.
+    replaced at any depth by a ``BulkDataURI`` served by the WADO-RS bulkdata
+    route.  The URI is relative to the request it is returned from:
+    ``instances/{sop}/bulkdata/{tag path}`` for series metadata
+    (*relative_to* ``"series"``) and ``series/{series}/instances/…`` for study
+    metadata (``"study"``).  Instances whose SOP (or, for study metadata,
+    Series) Instance UID is missing or not a plain DICOM UID keep their
+    values inline.
     """
     obj = json.loads(raw_json)
     filtered = {k: v for k, v in obj.items() if _DICOM_TAG_RE.match(k)}
     if inline_binary_max is not None:
-        sop = (filtered.get("00080018") or {}).get("Value") or [None]
-        if isinstance(sop[0], str) and sop[0]:
-            prefix = f"instances/{sop[0]}/bulkdata"
+        sop = _first_uid(filtered, "00080018")
+        series = _first_uid(filtered, "0020000E")
+        prefix = None
+        if sop and relative_to == "series":
+            prefix = f"instances/{sop}/bulkdata"
+        elif sop and series and relative_to == "study":
+            prefix = f"series/{series}/instances/{sop}/bulkdata"
+        if prefix:
             filtered = {
                 k: _inline_to_bulkdata(k, v, inline_binary_max, prefix)
                 for k, v in filtered.items()

@@ -4,6 +4,8 @@ Unit tests for WADO-RS metadata slimming.
 Tests cover:
 - filter_dicom_json (non-DICOM keys, oversized InlineBinary -> BulkDataURI at any depth)
 - _stream_metadata_array (valid JSON array, batched chunks, row stream closed)
+- BulkDataURIs relative to the request level (series vs study)
+- unsafe SOP / Series UIDs keep values inline (no JSON or URI injection)
 - series/study metadata queries (warehouse-side BulkDataURI expression)
 """
 
@@ -25,8 +27,9 @@ if _GATEWAY_APP not in sys.path:
 
 import json
 
+import pytest
 from utils import wrapper
-from utils.dicom_tags import filter_dicom_json
+from utils.dicom_tags import BULKDATA_UID_PATTERN, filter_dicom_json
 from utils.queries import (
     METADATA_INLINE_BINARY_MAX,
     build_series_metadata_query,
@@ -115,6 +118,40 @@ class TestFilterDicomJson:
         out = json.loads(filter_dicom_json(json.dumps(obj), inline_binary_max=4096))
         assert out["200D3CF4"]["InlineBinary"] == _BIG
 
+    @pytest.mark.parametrize(
+        "sop",
+        [
+            '1.2"}, "X": {"BulkDataURI": "https://evil.example/x',
+            "1.2/../../x",
+            "1.2?x=1",
+            "1.2#x",
+            "",
+            "9" * 65,
+        ],
+    )
+    def test_unsafe_sop_uid_keeps_inline_binary(self, sop):
+        raw = _meta(**{"00080018": {"vr": "UI", "Value": [sop]}})
+        out = json.loads(filter_dicom_json(raw, inline_binary_max=4096))
+        assert out["200D3CF4"]["InlineBinary"] == _BIG
+        assert not [k for k, v in out.items() if "BulkDataURI" in v]
+        assert out["00080018"]["Value"] == [sop]
+        assert "X" not in out
+
+    def test_study_level_uri_is_relative_to_study(self):
+        raw = _meta(**{"0020000E": {"vr": "UI", "Value": ["1.2.9"]}})
+        out = json.loads(filter_dicom_json(raw, inline_binary_max=4096, relative_to="study"))
+        assert out["200D3CF4"]["BulkDataURI"] == ("series/1.2.9/instances/1.2.3/bulkdata/200D3CF4")
+        assert out["00880200"]["Value"][0]["7FE00010"]["BulkDataURI"] == (
+            "series/1.2.9/instances/1.2.3/bulkdata/00880200/0/7FE00010"
+        )
+
+    @pytest.mark.parametrize("series", [None, "1.2/x", '1.2"'])
+    def test_study_level_without_safe_series_uid_keeps_inline_binary(self, series):
+        extra = {} if series is None else {"0020000E": {"vr": "UI", "Value": [series]}}
+        raw = _meta(**extra)
+        out = json.loads(filter_dicom_json(raw, inline_binary_max=4096, relative_to="study"))
+        assert out["200D3CF4"]["InlineBinary"] == _BIG
+
 
 class _RowStream:
     """Iterator standing in for the SQL client's row generator."""
@@ -148,6 +185,24 @@ class TestStreamMetadataArray:
         assert len(chunks) == 3
         assert stream.closed
 
+    def test_study_level_passes_relative_to(self):
+        meta = {
+            "00080018": {"vr": "UI", "Value": ["1.2.3"]},
+            "0020000E": {"vr": "UI", "Value": ["1.2.9"]},
+            "00420011": {"vr": "OB", "InlineBinary": "A" * (METADATA_INLINE_BINARY_MAX + 1)},
+        }
+        stream = _RowStream([])
+        body = json.loads(
+            "".join(
+                wrapper._stream_metadata_array(
+                    [json.dumps(meta)], stream, "study metadata", "study"
+                )
+            )
+        )
+        assert body[0]["00420011"]["BulkDataURI"] == (
+            "series/1.2.9/instances/1.2.3/bulkdata/00420011"
+        )
+
     def test_closes_row_stream_when_aborted(self):
         rows = self._rows(200)
         stream = _RowStream(rows[1:])
@@ -171,7 +226,7 @@ class TestMetadataQueries:
 
     def test_query_emits_bulkdata_uri_and_falls_back_to_raw_meta(self):
         query, _ = build_series_metadata_query("main.pixels.object_catalog", "1.2", "1.2.3")
-        assert '"BulkDataURI":"instances/' in query
+        assert "'BulkDataURI', concat('instances/', meta:['00080018']" in query
         assert "'/bulkdata/'" in query
         assert "'00281201'" in query  # palette LUT data stays inline
         assert "coalesce(concat(" in query
@@ -181,7 +236,26 @@ class TestMetadataQueries:
         query, _ = build_study_metadata_query("main.pixels.object_catalog", "1.2")
         assert "from_json(meta::string, 'map<string,string>')" in query
 
-    def test_query_has_no_stray_percent(self):
+    def test_replacement_is_escaped_and_uids_validated(self):
+        # The UIDs and VR come from the DICOM file: build the element with
+        # to_json (escapes them) and only when the UIDs are plain DICOM UIDs.
+        query, _ = build_series_metadata_query("main.pixels.object_catalog", "1.2", "1.2.3")
+        assert "to_json(named_struct(" in query
+        assert f"meta:['00080018'].Value[0]::string RLIKE '{BULKDATA_UID_PATTERN}'" in query
+        assert '"BulkDataURI":"' not in query
+
+    def test_study_query_uris_are_relative_to_study(self):
+        query, _ = build_study_metadata_query("main.pixels.object_catalog", "1.2")
+        assert "concat('series/', meta:['0020000E'].Value[0]::string, '/instances/'" in query
+        assert f"meta:['0020000E'].Value[0]::string RLIKE '{BULKDATA_UID_PATTERN}'" in query
+
+    @pytest.mark.parametrize(
+        "query, params",
+        [
+            build_series_metadata_query("main.pixels.object_catalog", "1.2", "1.2.3"),
+            build_study_metadata_query("main.pixels.object_catalog", "1.2"),
+        ],
+    )
+    def test_query_has_no_stray_percent(self, query, params):
         # pyformat parameters: a bare '%' would break bind-parameter substitution.
-        query, params = build_series_metadata_query("main.pixels.object_catalog", "1.2", "1.2.3")
         assert (query % {k: "x" for k in params}).count("%") == 0

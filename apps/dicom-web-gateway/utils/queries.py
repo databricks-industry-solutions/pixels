@@ -17,7 +17,7 @@ import os
 import re
 from typing import Any, Dict
 
-from .dicom_tags import INLINE_ALWAYS_TAGS
+from .dicom_tags import BULKDATA_UID_PATTERN, INLINE_ALWAYS_TAGS
 from .sql_client import validate_table_name
 
 # ---------------------------------------------------------------------------
@@ -41,9 +41,10 @@ except (TypeError, ValueError):
 # private blobs can make a single instance's ``meta`` tens of MB (e.g. Hologic
 # tomosynthesis).  The metadata queries replace, on the warehouse, any
 # top-level ``InlineBinary`` element larger than this many characters with a
-# ``BulkDataURI`` (``instances/{sop}/bulkdata/{tag}``, relative to the series),
-# so the blobs are never transferred to the gateway and clients fetch them on
-# demand from the bulkdata route.  Override via
+# ``BulkDataURI`` (``instances/{sop}/bulkdata/{tag}`` for series metadata,
+# ``series/{series}/instances/{sop}/bulkdata/{tag}`` for study metadata, i.e.
+# relative to the request URL), so the blobs are never transferred to the
+# gateway and clients fetch them on demand from the bulkdata route.  Override via
 # ``PIXELS_METADATA_INLINE_BINARY_MAX``.
 try:
     METADATA_INLINE_BINARY_MAX = max(
@@ -53,19 +54,38 @@ except (TypeError, ValueError):
     METADATA_INLINE_BINARY_MAX = 4096
 
 _SOP_UID_SQL = "meta:['00080018'].Value[0]::string"
+_SERIES_UID_SQL = "meta:['0020000E'].Value[0]::string"
 
 
-def _slim_meta_sql() -> str:
+def _slim_meta_sql(relative_to: str = "series") -> str:
     """SQL expression rebuilding ``meta`` as a JSON string without non-DICOM
     keys, with oversized ``InlineBinary`` elements replaced by a BulkDataURI.
+
+    The URI is relative to the request URL: ``instances/{sop}/…`` for series
+    metadata (*relative_to* ``"series"``), ``series/{series}/instances/{sop}/…``
+    for study metadata (``"study"``).
 
     ``from_json(..., 'map<string,string>')`` keeps each element's value as raw
     JSON text, so the other elements are emitted unchanged.  ``SQ`` elements
     are left to the gateway (``filter_dicom_json``), which rewrites nested
     values.  If ``from_json`` fails the raw ``meta`` is returned, so an
     instance is never lost.
+
+    The UIDs and VR come from the DICOM file, so the replacement element is
+    built with ``to_json`` (which escapes them) and is only emitted when the
+    UIDs are plain DICOM UIDs (``BULKDATA_UID_PATTERN``); otherwise the value
+    stays inline.  Keys are validated hex tags and written directly.
     """
     inline_always = ", ".join(f"'{t}'" for t in sorted(INLINE_ALWAYS_TAGS))
+    if relative_to == "study":
+        uid_check = (
+            f"{_SOP_UID_SQL} RLIKE '{BULKDATA_UID_PATTERN}' "
+            f"AND {_SERIES_UID_SQL} RLIKE '{BULKDATA_UID_PATTERN}'"
+        )
+        uri_prefix = f"'series/', {_SERIES_UID_SQL}, '/instances/', {_SOP_UID_SQL}"
+    else:
+        uid_check = f"{_SOP_UID_SQL} RLIKE '{BULKDATA_UID_PATTERN}'"
+        uri_prefix = f"'instances/', {_SOP_UID_SQL}"
     return f"""
     coalesce(concat('{{', array_join(transform(
         filter(
@@ -77,10 +97,10 @@ def _slim_meta_sql() -> str:
                AND upper(e.key) NOT IN ({inline_always})
                AND instr(e.value, '"InlineBinary"') > 0
                AND get_json_object(e.value, '$.vr') <> 'SQ'
-               AND {_SOP_UID_SQL} IS NOT NULL,
-               concat('{{"vr":"', get_json_object(e.value, '$.vr'),
-                      '","BulkDataURI":"instances/', {_SOP_UID_SQL},
-                      '/bulkdata/', e.key, '"}}'),
+               AND {uid_check},
+               to_json(named_struct(
+                   'vr', get_json_object(e.value, '$.vr'),
+                   'BulkDataURI', concat({uri_prefix}, '/bulkdata/', e.key))),
                e.value))
     ), ','), '}}'), meta::string) AS meta"""
 
@@ -378,7 +398,7 @@ def build_study_metadata_query(
     """
     validate_table_name(pixels_table)
     query = f"""
-    SELECT {_slim_meta_sql()}
+    SELECT {_slim_meta_sql("study")}
     FROM IDENTIFIER(%(pixels_table)s)
     WHERE study_uid = %(study_uid)s
     """

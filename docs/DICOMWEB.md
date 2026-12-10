@@ -458,14 +458,19 @@ network call.
   Ingestion stores binary elements (OB/OW/UN/…) inline as base64, so vendor
   private blobs can make one instance tens of MB. The warehouse query replaces
   top-level `InlineBinary` values larger than `PIXELS_METADATA_INLINE_BINARY_MAX`
-  characters with `{"vr": …, "BulkDataURI": "instances/{sop}/bulkdata/{tag}"}`
-  (relative to the series) before they reach the gateway; the gateway then
-  removes non-DICOM keys and rewrites any remaining oversized `InlineBinary`
-  inside sequences the same way, with a tag path such as
-  `bulkdata/54000100/0/54001010`. Palette colour LUT data (0028,1201–1204 and
-  0028,1221–1223) always stays inline, because cornerstone does not resolve a
-  `BulkDataURI` for it. If the warehouse cannot parse an instance's `meta`, the
-  raw value is returned so the instance is never dropped
+  characters with `{"vr": …, "BulkDataURI": …}` before they reach the gateway;
+  the gateway then removes non-DICOM keys and rewrites any remaining oversized
+  `InlineBinary` inside sequences the same way, with a tag path such as
+  `bulkdata/54000100/0/54001010`. The URI is relative to the request URL:
+  `instances/{sop}/bulkdata/{tag}` in series metadata and
+  `series/{series}/instances/{sop}/bulkdata/{tag}` in study metadata. Values
+  stay inline when the instance's SOP Instance UID (or, for study metadata,
+  Series Instance UID) is not a plain DICOM UID (digits and dots, at most 64
+  characters), so file contents can never alter the JSON or the URI. Palette
+  colour LUT data (0028,1201–1204 and 0028,1221–1223) always stays inline,
+  because cornerstone does not resolve a `BulkDataURI` for it. If the warehouse
+  cannot parse an instance's `meta`, the raw value is returned so the instance
+  is never dropped
 - Bulkdata retrieval — `…/instances/{sop}/bulkdata/{tagPath}` returns the
   decoded bytes of one element (read from `meta` on the warehouse) as
   `application/octet-stream`, or `multipart/related` when the `Accept` header
