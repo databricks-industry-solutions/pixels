@@ -9,7 +9,9 @@ dependencies:
   - torch==2.8.0+cu128
   - torchvision==0.23.0+cu128
   - torchaudio==2.8.0+cu128
-  - numpy>=1.24.4
+  # cap numpy<2 so pip doesn't start from numpy 2 and backtrack into old matplotlib
+  # sdists that no longer build
+  - numpy>=1.26,<2
   # --- NV-Reason-CT model deps (validated via the 1xH100 smoke test) ---
   - transformers>=4.57
   - accelerate
@@ -20,7 +22,7 @@ dependencies:
   # --- Pixels DICOMweb datastore (series_to_nifti) deps ---
   # custom monailabel wheel ships the DatabricksClient; path resolved from the
   # extracted vista3d archive at log time (see register-nvreasonct.py).
-  - ./artifacts/monailabel-0.8.5-py3-none-any.whl
+  - ./artifacts/monailabel-0.8.6-py3-none-any.whl
   - pydicom==3.0.2
   - dicomweb-client[gcp]>=0.59.1
   - simpleitk

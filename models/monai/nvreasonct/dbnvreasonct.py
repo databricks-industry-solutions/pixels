@@ -7,6 +7,25 @@ import time
 
 logger = logging.getLogger(__name__)
 
+# Pinned Hugging Face revision of nvidia/NV-Reason-CT (commit of 2026-09-25). The register
+# step downloads this revision and logs it as the "nv_reason_ct" model artifact, so the
+# weights and the trust_remote_code files (model.py, processor.py) are stored in Unity
+# Catalog with the model and the serving container does not pull ~10 GB from Hugging Face.
+NV_REASON_CT_REPO = "nvidia/NV-Reason-CT"
+NV_REASON_CT_REVISION = "386b93e034983f6c1fc841a43833a1b6a0cd9c13"
+
+
+def download_nv_reason_ct(dest_dir):
+    """Download the pinned NV-Reason-CT revision (weights, configs, remote code) to dest_dir."""
+    from huggingface_hub import snapshot_download
+
+    return snapshot_download(
+        repo_id=NV_REASON_CT_REPO,
+        revision=NV_REASON_CT_REVISION,
+        local_dir=dest_dir,
+        ignore_patterns=["assets/*", "*.md", ".gitattributes", ".gitignore"],
+    )
+
 
 class DBNVReasonCTModel(mlflow.pyfunc.PythonModel):
     """
@@ -34,17 +53,21 @@ class DBNVReasonCTModel(mlflow.pyfunc.PythonModel):
         "You are an expert radiologist. Review this CT volume systematically and "
         "provide a concise, structured findings report."
     )
-    MODEL_ID = "nvidia/NV-Reason-CT"
+    MODEL_ID = NV_REASON_CT_REPO
 
     def load_context(self, context=None):
         self.logger = logging.getLogger(__name__)
         self.model = None
         self.processor = None
 
+        # The weights ship inside the registered model (artifact "nv_reason_ct"). Without it
+        # (local testing, or a version logged before the artifact existed) they come from
+        # Hugging Face, pinned to the same revision.
         artifacts = getattr(context, "artifacts", None) or {}
         self.model_path = artifacts.get("nv_reason_ct") or os.environ.get(
             "NV_REASON_CT_MODEL", self.MODEL_ID
         )
+        self.weights_source = "registered model" if "nv_reason_ct" in artifacts else "huggingface"
 
         # Load eagerly only where a GPU exists (the serving container). MLflow can
         # call load_context at log time on a CPU-only, torch-less environment; the
@@ -63,18 +86,24 @@ class DBNVReasonCTModel(mlflow.pyfunc.PythonModel):
         import torch
         from transformers import AutoModelForImageTextToText, AutoProcessor
 
-        self.logger.warning(f"NV-Reason-CT - loading model from {self.model_path}")
+        self.logger.warning(
+            f"NV-Reason-CT - loading model from {self.model_path} ({self.weights_source})"
+        )
+        pinned = {"revision": NV_REASON_CT_REVISION} if self.model_path == NV_REASON_CT_REPO else {}
         self.model = (
             AutoModelForImageTextToText.from_pretrained(
                 self.model_path,
                 trust_remote_code=True,
+                **pinned,
                 dtype=torch.bfloat16,
                 attn_implementation="sdpa",
             )
             .eval()
             .to("cuda")
         )
-        self.processor = AutoProcessor.from_pretrained(self.model_path, trust_remote_code=True)
+        self.processor = AutoProcessor.from_pretrained(
+            self.model_path, trust_remote_code=True, **pinned
+        )
         self.logger.warning("NV-Reason-CT - model loaded")
 
     def _datastore(self, table=None):
@@ -164,7 +193,9 @@ class DBNVReasonCTModel(mlflow.pyfunc.PythonModel):
                 return json.dumps(
                     {
                         "name": "NV-Reason-CT",
-                        "model": self.model_path,
+                        "model": NV_REASON_CT_REPO,
+                        "revision": NV_REASON_CT_REVISION,
+                        "weights": getattr(self, "weights_source", "huggingface"),
                         "task": "3D CT radiology report / QA / multi-step reasoning",
                         "input": "series_uid -> NIfTI (chest/abdomen CT, HU) + text prompt",
                         "output": "text",

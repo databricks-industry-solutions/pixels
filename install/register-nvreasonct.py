@@ -5,13 +5,16 @@
 # MAGIC Logs the `DBNVReasonCTModel` pyfunc (NVIDIA NV-Reason-CT, 3D CT VLM) and
 # MAGIC registers it with a `champion` alias. Reuses the Pixels DICOMweb datastore
 # MAGIC (`common/`) + the patched `monailabel` wheel shipped in `vista3d.tar.gz`.
+# MAGIC The model weights (a pinned Hugging Face revision, ~10 GB) are logged with the
+# MAGIC model as the `nv_reason_ct` artifact, so they live in Unity Catalog and the
+# MAGIC serving endpoint does not download them at container start.
 # MAGIC
 # MAGIC Params (widgets): `catalog`, `schema`, `volume`, `model_uc_name`.
 
 # COMMAND ----------
 
 # DBTITLE 1,Match the serving env's MLflow (older MLflow calls load_context at log time)
-# MAGIC %pip install -q mlflow==3.11.1
+# MAGIC %pip install -q mlflow==3.11.1 "huggingface_hub>=0.34"
 # MAGIC dbutils.library.restartPython()
 
 # COMMAND ----------
@@ -53,6 +56,20 @@ assert os.path.isdir(os.path.join(_root, "nvreasonct")), "nvreasonct/ missing â€
 os.chdir(_root)
 sys.path.insert(0, _root)
 print("extracted ->", _root, "| contents:", os.listdir(_root))
+
+# COMMAND ----------
+
+# DBTITLE 1,Download NV-Reason-CT weights (pinned Hugging Face revision)
+# Logged with the model below, so the weights and the trust_remote_code files are stored in
+# Unity Catalog and the serving container loads them locally instead of from Hugging Face.
+from nvreasonct.dbnvreasonct import NV_REASON_CT_REVISION, download_nv_reason_ct
+
+_scratch = "/local_disk0/tmp" if os.access("/local_disk0", os.W_OK) else "/tmp"
+nv_reason_ct_weights = download_nv_reason_ct(os.path.join(_scratch, "nv_reason_ct"))
+_gb = sum(
+    os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(nv_reason_ct_weights) for f in fs
+) / 1e9
+print(f"NV-Reason-CT @ {NV_REASON_CT_REVISION[:12]}: {nv_reason_ct_weights} ({_gb:.1f} GB)")
 
 # COMMAND ----------
 
@@ -110,6 +127,12 @@ import mlflow
 from mlflow import MlflowClient
 from nvreasonct.dbnvreasonct import DBNVReasonCTModel
 
+# NV-Reason-CT ships weights as a single ~10.7 GB model.safetensors file. MLflow's
+# DatabricksSDKModelsArtifactRepository uses Files API upload (5-min timeout on >5 GB
+# files), so disable it here to use direct cloud multipart upload with 100 MB chunks.
+os.environ["MLFLOW_USE_DATABRICKS_SDK_MODEL_ARTIFACTS_REPO_FOR_UC"] = "false"
+os.environ["MLFLOW_MULTIPART_UPLOAD_CHUNK_SIZE"] = str(100 * 1024 * 1024)
+
 mlflow.set_registry_uri("databricks-uc")
 
 MODEL_DESCRIPTION = (
@@ -130,7 +153,8 @@ with mlflow.start_run():
         input_example=input_examples[1],
         code_paths=["./nvreasonct", "./common"],
         artifacts={
-            "monailabel-0.8.5": "./artifacts/monailabel-0.8.5-py3-none-any.whl",
+            "monailabel-0.8.6": "./artifacts/monailabel-0.8.6-py3-none-any.whl",
+            "nv_reason_ct": nv_reason_ct_weights,
         },
     )
 
@@ -139,6 +163,9 @@ latest = mlflow.register_model(logged.model_uri, model_uc_name)
 mc = MlflowClient()
 mc.set_registered_model_tag(model_uc_name, "accelerator", "pixels")
 mc.set_registered_model_alias(model_uc_name, "champion", latest.version)
+mc.set_model_version_tag(
+    model_uc_name, latest.version, "nv_reason_ct_revision", NV_REASON_CT_REVISION
+)
 mc.update_model_version(name=model_uc_name, version=latest.version, description=MODEL_DESCRIPTION)
 
 dbutils.notebook.exit(f"SUCCESS: registered {model_uc_name} v{latest.version} (champion)")
