@@ -131,7 +131,7 @@ $TOOLS_DIR/.venv/bin/python $TOOLS_DIR/scripts/validate/check_surfaces.py --prof
 
 - **Script surfaces:** every `kind: script` surface in `regression_surfaces`. Leave out `serving_inference` unless the plan includes it.
 - **Agent surfaces**, in parallel with the script:
-  - `browser_ohif`: spawn `pixels-browser-tester` with `VIEWER_URL`, the browser scenarios, and `OUT_DIR=$RUN/browser`. On `BLOCKED: needs SSO login`, ask the user to log in to the controlled browser, then re-run it once.
+  - `browser_ohif`: spawn `pixels-browser-tester` with `VIEWER_URL`, `PROFILE`, `TOOLS_DIR`, the browser scenarios, and `OUT_DIR=$RUN/browser`. It runs `scripts/validate/ohif_check.py`, a headless Chromium with the workspace token injected for the viewer origin, so no SSO login is needed. Then it inspects the screenshot. First-time setup: `.venv/bin/pip install playwright pillow`.
   - `redaction`, `wsi`: submit the notebook named in `impact-map.yml` as a one-off serverless job pointed at `<C>.pixels_pr<PR>`. PASS means the run succeeds and output rows are written.
   - `vlm`: `GET {viewer_url}/vlm/models`, then one `POST /vlm/analyze` on a demo instance. Use the request shape from `src/dbx/pixels/common/routes.py`.
 - A surface that fails for a reason the PR obviously can't cause (FEVM quota, a missing foundation model) is **BLOCKED**, not FAIL. Give the reason.

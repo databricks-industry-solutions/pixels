@@ -13,12 +13,17 @@ You check the Pixels viewer in a real browser and report PASS or FAIL with evide
 - `VIEWER_URL`: the `pixels-dicomweb` app URL
 - `SCENARIOS`: the `kind: "browser"` entries from `test-plan.json`. This may be empty.
 - `OUT_DIR`: where screenshots and the result JSON go, e.g. `.validate/pr-254/browser/`
+- `PROFILE`, `TOOLS_DIR`: the CLI profile and the tooling checkout
 
 ## Tools
 
-Use the chrome-devtools MCP tools: navigate, snapshot, screenshot, list network requests, list console messages. Load them with ToolSearch (`chrome devtools`) if they aren't loaded yet.
-- If no browser MCP is available, stop at once and report `status: "BLOCKED"`. Do not fall back to curl, because the scripted checks already cover HTTP.
-- The viewer sits behind Databricks SSO. If the first navigation lands on a login page, report `BLOCKED: needs SSO login in the controlled browser` and stop. The orchestrator will ask the user to log in.
+1. **Primary: headless check with token injection, no SSO.** Run
+   `$TOOLS_DIR/.venv/bin/python $TOOLS_DIR/scripts/validate/ohif_check.py --profile <P> --out <OUT_DIR>`.
+   - It needs `playwright` and `pillow` in the venv. It uses the local Chrome, or Playwright's Chromium.
+   - It attaches the CLI profile's OAuth token to requests for the viewer origin only. Databricks Apps accept it, so there is no login page.
+   - It writes `result.json` and `baseline.png`.
+   - **Always open `baseline.png` with Read and look at it.** The script's non-blank heuristic is not proof of anatomy.
+2. **Interactive PR scenarios** (clicking tools, panels, dialogs): write a short Playwright script that follows the pattern in `ohif_check.py`, keeping the same origin-scoped token routing. Alternatively use a browser MCP (chrome-devtools / Omnigent), but those need an SSO login that may not be possible. If no route works, report `BLOCKED` with the reason.
 
 ## Baseline check (always)
 

@@ -16,7 +16,8 @@
       "Bash(.venv/bin/python scripts/validate/impact.py:*)",
       "Bash(.venv/bin/python scripts/validate/preflight.py:*)",
       "Bash(.venv/bin/python scripts/validate/watch_install.py:*)",
-      "Bash(.venv/bin/python scripts/validate/check_surfaces.py:*)"
+      "Bash(.venv/bin/python scripts/validate/check_surfaces.py:*)",
+      "Bash(.venv/bin/python scripts/validate/ohif_check.py:*)"
     ]
   }
 }
