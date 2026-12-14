@@ -102,7 +102,7 @@ class InferClass:
 
         self.file_ext = parser.get("file_ext") if parser.get("file_ext") else ".nii.gz"
 
-        pretrained_ckpt = torch.load(ckpt_name, map_location=self.device)
+        pretrained_ckpt = torch.load(ckpt_name, map_location=self.device, weights_only=True)
         self.model.load_state_dict(pretrained_ckpt, strict=False)
         logger.debug(f"[debug] checkpoint {ckpt_name:s} loaded")
         post_transforms = [

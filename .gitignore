@@ -27,6 +27,7 @@ share/python-wheels/
 *.egg
 *.whl
 !models/monai/artifacts/*.whl
+models/monai/artifacts/vista3d/
 MANIFEST
 
 # PyInstaller
@@ -146,4 +147,6 @@ test_dbconnect.py
 
 models/monai/model/
 
-.claude/
+.claude/*
+!.claude/skills/
+.isaac/config.json
