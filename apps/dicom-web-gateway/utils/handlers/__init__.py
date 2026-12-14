@@ -28,6 +28,7 @@ from ._wado import (
     dicomweb_wado_series_metadata,
     dicomweb_wado_study_metadata,
     dicomweb_wado_uri,
+    frame_limiter,
 )
 
 __all__ = [
@@ -42,6 +43,7 @@ __all__ = [
     "dicomweb_wado_bulkdata",
     "dicomweb_wado_instance",
     "dicomweb_wado_instance_frames",
+    "frame_limiter",
     "dicomweb_wado_uri",
     # STOW-RS
     "dicomweb_stow_studies",

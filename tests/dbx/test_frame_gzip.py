@@ -38,7 +38,7 @@ class _FakeWrapper:
     def __init__(self, tsuid: str):
         self._tsuid = tsuid
 
-    def retrieve_instance_frames(self, study, series, sop, frame_numbers):
+    def retrieve_instance_frames(self, study, series, sop, frame_numbers, cancel=None):
         return iter([_FRAME for _ in frame_numbers]), self._tsuid
 
 

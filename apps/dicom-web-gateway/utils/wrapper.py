@@ -41,6 +41,7 @@ from .dicom_io import (
     get_file_part_local,
     progressive_streamer,
     stream_file,
+    wait_event,
 )
 from .dicom_tags import filter_dicom_json, format_dicomweb_response
 from .queries import (
@@ -707,6 +708,7 @@ class DICOMwebDatabricksWrapper:
         series_instance_uid: str,
         sop_instance_uid: str,
         frame_numbers: List[int],
+        cancel: threading.Event | None = None,
     ) -> tuple[Iterator[bytes], str]:
         """
         Retrieve specific frames using progressive streaming with
@@ -730,6 +732,9 @@ class DICOMwebDatabricksWrapper:
 
         Args:
             frame_numbers: 1-indexed frame numbers (per DICOMweb spec).
+            cancel: Set by the caller when the client disconnects; blocked
+                waits in the generator then stop instead of holding a thread
+                until their timeout.
 
         Returns:
             ``(frame_generator, transfer_syntax_uid)``
@@ -765,6 +770,7 @@ class DICOMwebDatabricksWrapper:
             filename,
             token,
             frame_numbers,
+            cancel,
         )
 
     @timing_decorator
@@ -1007,6 +1013,7 @@ class DICOMwebDatabricksWrapper:
         filename: str,
         token: str,
         frame_numbers: List[int],
+        cancel: threading.Event | None = None,
     ) -> tuple[Iterator[bytes], str]:
         """
         Serve frames via progressive streaming (tier 3 — cache miss).
@@ -1109,7 +1116,7 @@ class DICOMwebDatabricksWrapper:
                 t0 = time.time()
 
                 # Wait for this frame's offset to be discovered
-                frame_meta = state.wait_for_frame(frame_idx, timeout=120.0)
+                frame_meta = state.wait_for_frame(frame_idx, timeout=120.0, cancel=cancel)
                 if frame_meta is None:
                     raise HTTPException(
                         status_code=404,
@@ -1123,7 +1130,7 @@ class DICOMwebDatabricksWrapper:
                 # Try inline capture first (zero extra I/O)
                 slot = capture_slots.get(frame_idx)
                 if slot is not None:
-                    slot.ready.wait(timeout=120.0)
+                    wait_event(slot.ready, 120.0, cancel)
                     if slot.data is not None:
                         logger.debug(
                             f"frame {fn} from inline capture: "

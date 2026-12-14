@@ -940,6 +940,7 @@ downsampling to ≤ `max_points` (default 300) for lean responses.
 | `DICOMWEB_MAX_KEEPALIVE`              | No             | `100`                     | Volumes keepalive pool                                        |
 | `DICOMWEB_METRICS_INTERVAL`           | No             | `5`                       | Metrics push interval (s)                                     |
 | `DICOMWEB_ANYIO_THREAD_TOKENS`        | No             | `128`                     | AnyIO thread limiter for sync workloads                       |
+| `DICOMWEB_FRAME_THREAD_TOKENS`        | No             | `96`                      | Separate thread limiter for WADO-RS frame streaming (cancelled requests release it) |
 | `DICOMWEB_ENABLE_WADO_SERIES_PRIMING` | No             | `false`                   | Enable opportunistic series-level pre-priming                 |
 | `PIXELS_QIDO_MAX_LIMIT`               | No             | `1000`                    | Hard cap on QIDO-RS study-search rows (applies even when `?limit` is omitted)  |
 | `PIXELS_METADATA_INLINE_BINARY_MAX`   | No             | `4096`                    | WADO-RS metadata: `InlineBinary` values larger than this (chars) become `BulkDataURI` references |

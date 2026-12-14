@@ -987,6 +987,27 @@ file_prefetcher = FilePrefetcher()
 # ---------------------------------------------------------------------------
 
 
+# How often blocked frame waits re-check their cancel event.
+_CANCEL_POLL_S = 0.25
+
+
+class FrameRequestCancelled(Exception):
+    """The client of a frame request disconnected; stop waiting."""
+
+
+def wait_event(event: threading.Event, timeout: float, cancel: threading.Event | None) -> bool:
+    """``event.wait(timeout)`` that returns early (raising) when *cancel* is set."""
+    deadline = time.monotonic() + timeout
+    while not event.is_set():
+        if cancel is not None and cancel.is_set():
+            raise FrameRequestCancelled("request cancelled")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        event.wait(min(remaining, _CANCEL_POLL_S))
+    return True
+
+
 class _CaptureSlot:
     """Holds a frame capture request and its result."""
 
@@ -1041,7 +1062,12 @@ class _FileStreamState:
             self._capture_slots[frame_idx] = slot
             return slot
 
-    def wait_for_frame(self, frame_idx: int, timeout: float = 120.0) -> dict | None:
+    def wait_for_frame(
+        self,
+        frame_idx: int,
+        timeout: float = 120.0,
+        cancel: threading.Event | None = None,
+    ) -> dict | None:
         """Block until *frame_idx* is published or the stream ends.
 
         Returns the frame metadata dict, or ``None`` if the frame does
@@ -1050,6 +1076,7 @@ class _FileStreamState:
         Raises:
             Exception: Re-raises any error from the streaming worker.
             TimeoutError: If the timeout expires.
+            FrameRequestCancelled: If *cancel* is set (client went away).
         """
         deadline = time.monotonic() + timeout
         with self._condition:
@@ -1058,13 +1085,15 @@ class _FileStreamState:
                     raise self._error
                 if self._stream_complete:
                     return None
+                if cancel is not None and cancel.is_set():
+                    raise FrameRequestCancelled(f"frame {frame_idx}: request cancelled")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(
                         f"Timed out waiting for frame {frame_idx} "
                         f"({len(self.frames)} frames discovered so far)"
                     )
-                self._condition.wait(timeout=min(remaining, 1.0))
+                self._condition.wait(timeout=min(remaining, _CANCEL_POLL_S))
             return self.frames[frame_idx]
 
     @property

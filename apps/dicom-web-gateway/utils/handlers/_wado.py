@@ -11,13 +11,16 @@ WADO-RS / WADO-URI / Path-resolution / Prime handlers.
 """
 
 import concurrent.futures
+import inspect
 import json
 import os
+import threading
 import time
 import uuid
 import zlib
 from collections.abc import Iterable, Iterator
 
+import anyio
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import iterate_in_threadpool
@@ -49,6 +52,55 @@ try:
     _FRAME_GZIP_LEVEL = min(9, max(0, int(os.getenv("PIXELS_FRAME_GZIP_LEVEL", "1"))))
 except ValueError:
     _FRAME_GZIP_LEVEL = 1
+
+
+# Frame responses pull from a blocking generator (it may wait up to minutes for
+# a progressive stream to reach the frame).  They get their own thread
+# limiter so they can never use up the default AnyIO limiter that every
+# other sync route (QIDO, metadata, ...) needs.
+try:
+    _FRAME_THREAD_TOKENS = max(1, int(os.getenv("DICOMWEB_FRAME_THREAD_TOKENS", "96")))
+except ValueError:
+    _FRAME_THREAD_TOKENS = 96
+_frame_limiter: anyio.CapacityLimiter | None = None
+
+# anyio >= 4.1 renamed ``cancellable`` to ``abandon_on_cancel``.
+_ABANDON_KW = (
+    "abandon_on_cancel"
+    if "abandon_on_cancel" in inspect.signature(anyio.to_thread.run_sync).parameters
+    else "cancellable"
+)
+_DONE = object()
+
+
+def frame_limiter() -> anyio.CapacityLimiter:
+    """Thread limiter for frame requests (created lazily inside the event loop)."""
+    global _frame_limiter
+    if _frame_limiter is None:
+        _frame_limiter = anyio.CapacityLimiter(_FRAME_THREAD_TOKENS)
+    return _frame_limiter
+
+
+async def _iterate_frames(body: Iterator[bytes], cancel: threading.Event):
+    """Async view of the blocking frame generator.
+
+    Each ``next()`` runs in a thread from the frame limiter.  When the
+    client disconnects, Starlette cancels this iterator; the pending thread
+    call is abandoned (its limiter token is released at once) and *cancel*
+    is set so the generator's waits return within ``_CANCEL_POLL_S``
+    instead of holding the thread until their timeout.
+    """
+    limiter = frame_limiter()
+    try:
+        while True:
+            chunk = await anyio.to_thread.run_sync(
+                next, body, _DONE, limiter=limiter, **{_ABANDON_KW: True}
+            )
+            if chunk is _DONE:
+                return
+            yield chunk
+    finally:
+        cancel.set()
 
 
 def _accepts_gzip(request: Request) -> bool:
@@ -255,6 +307,7 @@ def dicomweb_wado_instance_frames(
         frame_numbers,
     )
 
+    cancel = threading.Event()
     try:
         # BOT resolution (cache/compute) happens eagerly — errors surface now
         frame_stream, transfer_syntax_uid = wrapper.retrieve_instance_frames(
@@ -262,6 +315,7 @@ def dicomweb_wado_instance_frames(
             series_instance_uid,
             sop_instance_uid,
             frame_numbers,
+            cancel=cancel,
         )
 
         mime_type = TRANSFER_SYNTAX_TO_MIME.get(transfer_syntax_uid, "application/octet-stream")
@@ -293,11 +347,12 @@ def dicomweb_wado_instance_frames(
             headers["Vary"] = "Accept-Encoding"
 
         return StreamingResponse(
-            iterate_in_threadpool(body),
+            _iterate_frames(body, cancel),
             media_type=f"multipart/related; type={mime_type}; boundary={boundary}",
             headers=headers,
         )
     except Exception:
+        cancel.set()
         logger.error(
             "WADO_FRAMES_FAIL req_id=%s study=%s series=%s instance=%s frames=%s",
             current_request_id(),
@@ -423,11 +478,13 @@ def dicomweb_wado_uri(request: Request) -> StreamingResponse | Response:
 
         logger.info(f"WADO-URI: frame {frame_number} requested")
 
+        cancel = threading.Event()
         frame_stream, transfer_syntax_uid = wrapper.retrieve_instance_frames(
             study_uid,
             series_uid,
             object_uid,
             [frame_number],
+            cancel=cancel,
         )
 
         mime_type = TRANSFER_SYNTAX_TO_MIME.get(
@@ -447,7 +504,7 @@ def dicomweb_wado_uri(request: Request) -> StreamingResponse | Response:
             yield f"--{boundary}--\r\n".encode()
 
         return StreamingResponse(
-            iterate_in_threadpool(single_frame_generator()),
+            _iterate_frames(single_frame_generator(), cancel),
             media_type=(f"multipart/related; type={mime_type}; boundary={boundary}"),
             headers={"Cache-Control": "private, max-age=3600"},
         )

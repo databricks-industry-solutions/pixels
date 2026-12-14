@@ -88,6 +88,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
+import anyio
 import httpx
 import psutil
 from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
@@ -106,6 +107,7 @@ from utils.handlers import (
     dicomweb_wado_bulkdata,
     dicomweb_wado_instance,
     dicomweb_wado_instance_frames,
+    frame_limiter,
     dicomweb_wado_series_metadata,
     dicomweb_wado_study_metadata,
     dicomweb_wado_uri,
@@ -574,19 +576,23 @@ def retrieve_series_metadata(
     "/instances/{sop_uid}/frames/{frame_list}",
     tags=["WADO-RS"],
 )
-def retrieve_instance_frames(
+async def retrieve_instance_frames(
     request: Request,
     study_uid: str,
     series_uid: str,
     sop_uid: str,
     frame_list: str,
 ):
-    return dicomweb_wado_instance_frames(
+    # Frame setup (path, BOT, header reads) runs on the frame thread pool, not
+    # the default one, so a burst of frame requests cannot delay QIDO/metadata.
+    return await anyio.to_thread.run_sync(
+        dicomweb_wado_instance_frames,
         request,
         study_uid,
         series_uid,
         sop_uid,
         frame_list,
+        limiter=frame_limiter(),
     )
 
 
