@@ -413,11 +413,11 @@ class TestProgressiveFileStreamer:
                     transfer_syntax_uid="1.2.840.10008.1.2.4.70",
                 )
 
-            # Wait for all frames
-            for i in range(3):
-                meta = state.wait_for_frame(i, timeout=5.0)
-                assert meta is not None
-                assert meta["frame_number"] == i
+                # Wait inside the patch: the worker runs in the background
+                for i in range(3):
+                    meta = state.wait_for_frame(i, timeout=5.0)
+                    assert meta is not None
+                    assert meta["frame_number"] == i
 
             # Wait for stream to complete
             deadline = time.monotonic() + 5.0

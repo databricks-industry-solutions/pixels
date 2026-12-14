@@ -112,6 +112,25 @@ _prefetch_session = _build_pooled_session(
 _session = _live_session
 
 
+def _env_seconds(name: str, default: float) -> float:
+    try:
+        return max(1.0, float(os.environ.get(name, default)))
+    except ValueError:
+        return default
+
+
+# Volumes reads must never hang.  ``requests`` applies the read timeout to each
+# wait for bytes (not the whole transfer), so a slow-but-moving download is
+# fine while a connection that stops sending fails instead of blocking forever.
+_VOLUMES_TIMEOUT = (
+    _env_seconds("PIXELS_VOLUMES_CONNECT_TIMEOUT_S", 30.0),
+    _env_seconds("PIXELS_VOLUMES_READ_TIMEOUT_S", 60.0),
+)
+# A progressive stream that has not received bytes for this long is treated
+# as failed: waiters stop waiting and the next request starts a fresh stream.
+_STREAM_STALL_S = _env_seconds("PIXELS_STREAM_STALL_S", 90.0)
+
+
 # ---------------------------------------------------------------------------
 # Shared async HTTP client for Volumes uploads (mirrors _session for reads)
 # ---------------------------------------------------------------------------
@@ -220,8 +239,10 @@ class BufferedStreamReader:
         chunk_size: int = _STREAM_CHUNK_SIZE,
         start_position: int = 0,
         tee_file=None,
+        on_chunk=None,
     ):
         self._iter = response.iter_content(chunk_size=chunk_size)
+        self._on_chunk = on_chunk
         self._response = response
         self._buf = b""
         self._off = 0
@@ -256,6 +277,8 @@ class BufferedStreamReader:
                 if chunk:
                     parts.append(chunk)
                     have += len(chunk)
+                    if self._on_chunk is not None:
+                        self._on_chunk()
             self._buf = b"".join(parts)
             self._off = 0
 
@@ -298,6 +321,8 @@ class BufferedStreamReader:
                     f"Unexpected end of stream at position {self._position + n - remaining} "
                     f"(wanted to skip {n} bytes, {remaining} remaining)"
                 )
+            if self._on_chunk is not None:
+                self._on_chunk()
             if not chunk:
                 continue
             if len(chunk) <= remaining:
@@ -342,7 +367,7 @@ def _fetch_bytes_range(
         range_str,
     )
     try:
-        resp = _session.get(db_file.to_api_url(), headers=headers)
+        resp = _session.get(db_file.to_api_url(), headers=headers, timeout=_VOLUMES_TIMEOUT)
     except Exception as exc:
         logger.error(
             "VOL_GET_FAIL req_id=%s path=%s range=%s elapsed_ms=%.1f: %s",
@@ -430,7 +455,9 @@ def stream_file(
         chunk_size,
     )
     try:
-        response = _session.get(db_file.to_api_url(), headers=headers, stream=True)
+        response = _session.get(
+            db_file.to_api_url(), headers=headers, stream=True, timeout=_VOLUMES_TIMEOUT
+        )
     except Exception as exc:
         logger.error(
             "VOL_STREAM_FAIL req_id=%s path=%s elapsed_ms=%.1f: %s",
@@ -953,6 +980,7 @@ class FilePrefetcher:
             db_file.to_api_url(),
             headers=headers,
             stream=True,
+            timeout=_VOLUMES_TIMEOUT,
         )
 
         if response.status_code != 200:
@@ -1033,6 +1061,9 @@ class _FileStreamState:
     """
 
     def __init__(self, local_path: str, data_start: int):
+        # Monotonic time the stream worker last made progress; None while the
+        # stream is still queued behind other streams (not started yet).
+        self.last_progress: float | None = None
         self.frames: dict[int, dict] = {}
         self._capture_slots: dict[int, _CaptureSlot] = {}
         self._condition = threading.Condition()
@@ -1087,6 +1118,11 @@ class _FileStreamState:
                     return None
                 if cancel is not None and cancel.is_set():
                     raise FrameRequestCancelled(f"frame {frame_idx}: request cancelled")
+                if self.is_stalled():
+                    raise TimeoutError(
+                        f"Progressive stream stalled: no data for {_STREAM_STALL_S:.0f} s "
+                        f"({len(self.frames)} frames discovered so far)"
+                    )
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(
@@ -1100,6 +1136,19 @@ class _FileStreamState:
     def is_complete(self) -> bool:
         with self._condition:
             return self._stream_complete
+
+    def touch(self) -> None:
+        """Record stream progress (called by the worker for every chunk)."""
+        self.last_progress = time.monotonic()
+
+    def is_stalled(self) -> bool:
+        """True if the started, unfinished stream has received nothing recently."""
+        last = self.last_progress
+        return (
+            last is not None
+            and not self._stream_complete
+            and time.monotonic() - last > _STREAM_STALL_S
+        )
 
     @property
     def has_error(self) -> bool:
@@ -1227,6 +1276,12 @@ class ProgressiveFileStreamer:
 
         with self._lock:
             existing = self._states.get(filename)
+            if existing is not None and existing.is_stalled():
+                logger.warning(
+                    f"Progressive stream for {filename} stalled "
+                    f"(no data for {_STREAM_STALL_S:.0f} s) — restarting it"
+                )
+                existing.mark_complete(error=TimeoutError("progressive stream stalled"))
             if existing is not None:
                 if not existing.has_error:
                     self._states.move_to_end(filename)
@@ -1354,13 +1409,17 @@ class ProgressiveFileStreamer:
         headers = _auth_headers(token)
         headers["Range"] = f"bytes={data_start}-"
 
-        part_path = f"{state.local_path}.{os.getpid()}.part"
+        # Unique per stream: a restarted stream must not share the temp file of
+        # the stalled one, which deletes it when its read finally times out.
+        part_path = f"{state.local_path}.{os.getpid()}.{id(state):x}.part"
         tee_fh = None
         try:
+            state.touch()
             response = _session.get(
                 db_file.to_api_url(),
                 headers=headers,
                 stream=True,
+                timeout=_VOLUMES_TIMEOUT,
             )
             if response.status_code not in (200, 206):
                 body = response.text[:500]
@@ -1379,6 +1438,7 @@ class ProgressiveFileStreamer:
                 chunk_size=_STREAM_CHUNK_SIZE,
                 start_position=data_start,
                 tee_file=tee_fh,
+                on_chunk=state.touch,
             )
 
             frame_idx = 0
@@ -1818,7 +1878,9 @@ def _compute_bot_via_stream(
 
     headers = _auth_headers(token)
     headers["Range"] = f"bytes={bot_item_pos}-"
-    response = _session.get(db_file.to_api_url(), headers=headers, stream=True)
+    response = _session.get(
+        db_file.to_api_url(), headers=headers, stream=True, timeout=_VOLUMES_TIMEOUT
+    )
 
     if response.status_code not in (200, 206):
         body = response.text[:500]

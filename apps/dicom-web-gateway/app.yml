@@ -104,6 +104,15 @@ env:
   # wait on a progressive stream can never starve QIDO / metadata requests
   - name: "DICOMWEB_FRAME_THREAD_TOKENS"
     value: "96"
+  # Volumes reads fail instead of hanging: connect timeout and longest wait for
+  # bytes; a progressive stream with no data for PIXELS_STREAM_STALL_S is
+  # failed and restarted by the next request
+  - name: "PIXELS_VOLUMES_CONNECT_TIMEOUT_S"
+    value: "30"
+  - name: "PIXELS_VOLUMES_READ_TIMEOUT_S"
+    value: "60"
+  - name: "PIXELS_STREAM_STALL_S"
+    value: "90"
   - name: "DICOMWEB_ENABLE_WADO_SERIES_PRIMING"
     value: "false"
   - name: "PIXELS_QIDO_MAX_LIMIT"

@@ -171,3 +171,61 @@ def test_cancelled_frame_requests_do_not_starve_other_routes(server):
     assert while_blocked_s < 1.0
     assert after_cancel_s < 1.0
     assert debug == {"blocked": 0, "frame_borrowed": 0}
+
+
+# ---------------------------------------------------------------------------
+# Stalled Volumes streams
+# ---------------------------------------------------------------------------
+
+
+def test_volumes_calls_have_timeouts():
+    import inspect
+
+    from utils import dicom_io
+
+    src = inspect.getsource(dicom_io)
+    calls = src.count("_session.get(")  # also matches _prefetch_session.get(
+    assert calls > 0
+    assert src.count("timeout=_VOLUMES_TIMEOUT") == calls
+
+
+def test_stalled_stream_fails_waiters_and_is_restarted(monkeypatch, tmp_path):
+    from unittest.mock import MagicMock, patch
+
+    from utils import dicom_io
+
+    monkeypatch.setattr(dicom_io, "_STREAM_STALL_S", 0.5)
+    hang = threading.Event()
+
+    def stuck_body():
+        hang.wait(10)  # Volumes stops sending bytes
+        yield b""
+
+    stuck = MagicMock(status_code=206)
+    stuck.iter_content.return_value = stuck_body()
+    db_file = MagicMock()
+    db_file.to_api_url.return_value = "https://example.com/stuck.dcm"
+    db_file.file_path = "/test/stuck.dcm"
+    header = b"\x00" * 128 + b"DICM" + b"\xe0\x7f\x10\x00OB\x00\x00\xff\xff\xff\xff"
+    header += b"\xfe\xff\x00\xe0\x00\x00\x00\x00"  # empty BOT item
+
+    streamer = dicom_io.ProgressiveFileStreamer(cache_dir=str(tmp_path))
+    try:
+        with patch("utils.dicom_io._session") as session:
+            session.get.return_value = stuck
+            first = streamer.get_or_start_stream(
+                "/test/stuck.dcm", "t", db_file, 132, 1, header, "1.2.840.10008.1.2.4.90"
+            )
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError, match="stalled"):
+                first.wait_for_frame(0, timeout=30.0)
+            assert time.monotonic() - t0 < 5.0
+
+            # The next request replaces the stalled stream instead of joining it
+            second = streamer.get_or_start_stream(
+                "/test/stuck.dcm", "t", db_file, 132, 1, header, "1.2.840.10008.1.2.4.90"
+            )
+            assert second is not first
+            assert first.has_error
+    finally:
+        hang.set()
