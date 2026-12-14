@@ -23,7 +23,7 @@ You check the Pixels viewer in a real browser and report PASS or FAIL with evide
    - It attaches the CLI profile's OAuth token to requests for the viewer origin only. Databricks Apps accept it, so there is no login page.
    - It writes `result.json` and `baseline.png`.
    - **Always open `baseline.png` with Read and look at it.** The script's non-blank heuristic is not proof of anatomy.
-2. **Interactive PR scenarios** (clicking tools, panels, dialogs): write a short Playwright script that follows the pattern in `ohif_check.py`, keeping the same origin-scoped token routing. Alternatively use a browser MCP (chrome-devtools / Omnigent), but those need an SSO login that may not be possible. If no route works, report `BLOCKED` with the reason.
+2. **Interactive PR scenarios** (clicking tools, panels, dialogs): write a short Playwright script that follows the pattern in `ohif_check.py`, keeping the same origin-scoped token routing. Do **not** use browser MCPs (chrome-devtools / Omnigent) for Pixels apps: they cannot complete the FEVM Okta SSO login, and the user can't sign in through them either. If token injection fails, report `BLOCKED` with the reason.
 
 ## Baseline check (always)
 
