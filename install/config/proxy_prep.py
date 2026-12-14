@@ -15,6 +15,22 @@ ctx = get_context()
 w = WorkspaceClient()
 
 
+def local_volume_file(path, cache_dir="/tmp"):
+  """Return a readable local path for a UC Volume file.
+
+  On serverless GPU the /Volumes mount is not always readable when the notebook
+  starts; then download the file once with the Files API.
+  """
+  if os.path.exists(path):
+    return path
+  local = os.path.join(cache_dir, os.path.basename(path))
+  if not os.path.exists(local):
+    import shutil
+    with open(local, "wb") as f:
+      shutil.copyfileobj(w.files.download(path).contents, f)
+  return local
+
+
 # COMMAND ----------
 
 def init_widgets(show_volume=False):

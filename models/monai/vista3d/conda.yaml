@@ -40,5 +40,9 @@ dependencies:
   - huggingface_hub
   - simpleitk
   - databricks-sdk==0.170.0
+  # tensorboard (monai extra) is generated with protobuf 6.33.6 and fails to import on an
+  # older runtime; express model deployment would otherwise reuse the serverless image's
+  # older protobuf, which still satisfies tensorboard's declared range
+  - protobuf>=6.33.6,<7
   - pylibjpeg-openjpeg==2.3.0
 name: mlflow-env
