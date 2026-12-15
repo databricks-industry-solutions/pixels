@@ -4,9 +4,9 @@ from databricks.connect import DatabricksSession
 from pyspark.sql import SparkSession
 from databricks.sdk.runtime import dbutils
 
-# Catalog and Schema configuration
-CATALOG = "main"
-SCHEMA = "pixels_solacc_gitactions"
+# Catalog and Schema configuration (override for workspaces without a `main` catalog)
+CATALOG = os.environ.get("PIXELS_TEST_CATALOG", "main")
+SCHEMA = os.environ.get("PIXELS_TEST_SCHEMA", "pixels_solacc_gitactions")
 
 # Volume configuration
 VOLUME_NAME = "pixels_volume_test"

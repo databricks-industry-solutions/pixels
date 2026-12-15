@@ -1,0 +1,103 @@
+# Pixels PR impact map — changed paths → runtime surfaces to regression-test.
+#
+# Consumed by scripts/validate/impact.py (deterministic) and by the
+# pixels-pr-analyst subagent (which may ADD surfaces with a justification,
+# never remove them).
+#
+# Matching: fnmatch-style globs against repo-relative paths; `**` matches across
+# directories. A file may match several rules; surfaces are unioned.
+#
+# Surface kinds:
+#   script — implemented in scripts/validate/check_surfaces.py
+#   agent  — exercised by the orchestrator / a subagent (browser, workflow runs)
+
+surfaces:
+  dashboard:         {kind: script, cost: low,    desc: "Lakeview dashboard ACTIVE, datasets present, warehouse assigned"}
+  genie:             {kind: script, cost: medium, desc: "Genie answers 'How many DICOM studies are there?' with 9"}
+  vector_search:     {kind: script, cost: low,    desc: "pixels_vs_endpoint ONLINE and dicom_tags_vs index ready"}
+  gateway_health:    {kind: script, cost: low,    desc: "Gateway /health returns ok"}
+  gateway_qido:      {kind: script, cost: low,    desc: "QIDO studies → series → instances for the demo study"}
+  gateway_wado:      {kind: script, cost: low,    desc: "WADO series metadata + first frame bytes"}
+  viewer_ui:         {kind: script, cost: low,    desc: "Viewer serves the OHIF SPA shell"}
+  viewer_obo:        {kind: script, cost: low,    desc: "Viewer → gateway reverse proxy (OBO) returns studies"}
+  monai_proxy:       {kind: script, cost: low,    desc: "Viewer /api/monai/ returns MONAI Label info"}
+  nifti:             {kind: script, cost: low,    desc: "NIfTI /related + /fetch, or the documented 404 when disabled"}
+  serving_info:      {kind: script, cost: low,    desc: "Serving endpoint READY and answers the info action"}
+  serving_inference: {kind: script, cost: high,   desc: "Vista3D inference on the demo lung CT series (~60s GPU)"}
+  stow:              {kind: script, cost: medium, desc: "STOW-RS upload of a synthetic CT instance, then visible via QIDO"}
+  lakebase:          {kind: script, cost: low,    desc: "Lakebase instance available and instance_paths synced"}
+  logs:              {kind: script, cost: low,    desc: "App + serving logs free of unexpected tracebacks"}
+  browser_ohif:      {kind: agent,  cost: medium, desc: "pixels-browser-tester renders the demo study in OHIF (MPR frames + 200s)"}
+  redaction:         {kind: agent,  cost: high,   desc: "Run workflow/redactor_task.ipynb on one series as a one-off job"}
+  wsi:               {kind: agent,  cost: high,   desc: "Run notebooks/wsi/01-ingest-wsi.py as a one-off job"}
+  vlm:               {kind: agent,  cost: medium, desc: "Viewer /vlm/models + one /vlm/analyze call"}
+
+# Always run after a successful install, whatever the diff.
+smoke: [gateway_health, gateway_qido, viewer_ui, viewer_obo, serving_info, dashboard]
+
+# If every changed file matches one of these, skip deploy entirely (static gates only).
+docs_only: ["docs/**", "wiki/**", "images/**", "*.md", "LICENSE", "NOTICE", ".github/pull_request_template.md"]
+
+# Files that touch packaging/infra affect everything.
+full_suite: ["requirements*.txt", "setup.py", "setup.cfg", "databricks.yml", "targets.yml", "resources/**",
+             "install/config/**", "Makefile", "src/dbx/pixels/version.py"]
+
+rules:
+  - name: shared app code
+    paths: ["src/dbx/pixels/common/**", "src/dbx/pixels/logging.py"]
+    surfaces: [gateway_health, gateway_qido, gateway_wado, viewer_ui, viewer_obo, monai_proxy, vlm, browser_ohif, logs]
+
+  - name: gateway app
+    paths: ["apps/dicom-web-gateway/**", "src/dbx/pixels/databricks_file.py", "install/deploy-gateway.ipynb"]
+    surfaces: [gateway_health, gateway_qido, gateway_wado, viewer_obo, stow, nifti, lakebase, browser_ohif, logs]
+
+  - name: NIfTI overlay
+    paths: ["apps/dicom-web-gateway/utils/queries_nifti.py", "apps/dicom-web-gateway/utils/handlers/_nifti.py",
+            "src/dbx/pixels/resources/sql/CREATE_NIFTI_SEGMENTATIONS.sql", "notebooks/nifti/**"]
+    surfaces: [nifti, browser_ohif]
+    # NIfTI routes are enabled by default (databricks.yml), so no deploy_vars are needed.
+
+  - name: viewer app
+    paths: ["apps/dicom-web/**", "install/deploy-viewer.ipynb", "install/create-apps.ipynb"]
+    surfaces: [viewer_ui, viewer_obo, monai_proxy, vlm, browser_ohif, logs]
+
+  - name: lakebase
+    paths: ["src/dbx/pixels/lakebase.py", "install/deploy-lakebase.ipynb", "install/deploy-grants.ipynb",
+            "src/dbx/pixels/dicom/cache/**", "workflow/build_bot_cache.ipynb"]
+    surfaces: [lakebase, gateway_qido, gateway_wado, viewer_obo, browser_ohif]
+
+  - name: catalog + ingest + DICOM metadata
+    paths: ["src/dbx/pixels/catalog.py", "src/dbx/pixels/utils.py", "src/dbx/pixels/path_extractor.py",
+            "src/dbx/pixels/dicom/**", "install/init-schema.ipynb", "install/dcm-demo.ipynb",
+            "src/dbx/pixels/resources/sql/**"]
+    surfaces: [dashboard, genie, gateway_qido, gateway_wado, stow, browser_ohif]
+
+  - name: STOW
+    paths: ["src/dbx/pixels/dicom/stow/**", "workflow/stow_*.ipynb", "install/stow-processor.ipynb",
+            "apps/dicom-web-gateway/utils/handlers/_stow.py"]
+    surfaces: [stow, gateway_qido]
+
+  - name: redaction / de-identification
+    paths: ["src/dbx/pixels/dicom/redactor/**", "workflow/redactor_task.ipynb", "src/dbx/pixels/common/redaction_utils.py"]
+    surfaces: [redaction]
+
+  - name: model serving + MONAI
+    paths: ["src/dbx/pixels/modelserving/**", "src/dbx/pixels/m2m.py", "models/monai/**",
+            "install/register-model.py", "install/deploy-endpoint.py", "install/validate-model.py"]
+    surfaces: [serving_info, serving_inference, monai_proxy, browser_ohif]
+
+  - name: VLM / prompts
+    paths: ["src/dbx/pixels/prompt/**", "src/dbx/pixels/common/vlm_utils.py", "install/*nvreasonct*"]
+    surfaces: [vlm]
+
+  - name: dashboard + Genie + vector search
+    paths: ["ai-bi/**", "scripts/render_dashboard.py", "install/genie-space.ipynb", "install/post-install-update.py"]
+    surfaces: [dashboard, genie, vector_search]
+
+  - name: WSI
+    paths: ["src/dbx/pixels/wsi/**", "notebooks/wsi/**"]
+    surfaces: [wsi]
+
+  - name: install validation
+    paths: ["install/validate-install.py", "install/uninstall.py"]
+    surfaces: []   # exercised by the install run itself and by teardown

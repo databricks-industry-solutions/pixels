@@ -149,4 +149,9 @@ models/monai/model/
 
 .claude/*
 !.claude/skills/
+!.claude/agents/
+!.claude/settings.json
 .isaac/config.json
+
+# PR validation agent run state (validate-pr skill)
+.validate/

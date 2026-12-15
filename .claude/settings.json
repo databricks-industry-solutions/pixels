@@ -1,0 +1,23 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(gh pr view:*)",
+      "Bash(gh pr diff:*)",
+      "Bash(gh auth status)",
+      "Bash(make dev)",
+      "Bash(make style)",
+      "Bash(make build)",
+      "Bash(databricks auth profiles)",
+      "Bash(databricks apps get:*)",
+      "Bash(databricks apps logs:*)",
+      "Bash(databricks jobs get-run:*)",
+      "Bash(databricks jobs get-run-output:*)",
+      "Bash(databricks bundle validate:*)",
+      "Bash(.venv/bin/python scripts/validate/impact.py:*)",
+      "Bash(.venv/bin/python scripts/validate/preflight.py:*)",
+      "Bash(.venv/bin/python scripts/validate/watch_install.py:*)",
+      "Bash(.venv/bin/python scripts/validate/check_surfaces.py:*)",
+      "Bash(.venv/bin/python scripts/validate/ohif_check.py:*)"
+    ]
+  }
+}

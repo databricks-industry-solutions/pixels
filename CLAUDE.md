@@ -218,6 +218,8 @@ Tests live in `tests/` and run with `pytest -s --import-mode=importlib`.
 
 **MANDATORY before every commit**: run the full integration suite below — not just `validate_install`. `validate_install` confirms resources exist and respond, but does **not** exercise the viewer→gateway OBO chain, the viewer→MONAI proxy, OHIF rendering in a real browser, model inference, or Genie. A green `validate_install` is necessary but not sufficient. Report pass/fail per surface in the commit summary.
 
+**Automated:** `/validate-pr <PR> --profile <fresh-fevm-profile>` (`.claude/skills/validate-pr/`) runs this whole suite end to end on a dedicated FEVM workspace: lint, unit tests, deploy, install, PR-specific scenarios, impact-based regressions (`scripts/validate/check_surfaces.py`, rules in `impact-map.yml`), an OHIF browser check, and a report.
+
 After the install job completes, validate all 8 user surfaces. Replace `MY_WORKSPACE` with your CLI profile and adjust catalog/schema to match your `--var` overrides.
 
 #### 1. Dashboard

@@ -25,7 +25,7 @@ from databricks.sdk.errors.base import DatabricksError
 APPS = ["pixels-dicomweb", "pixels-dicomweb-gateway"]
 SERVING_ENDPOINT = "pixels-monai-uc"
 LAKEBASE_INSTANCE = "pixels-lakebase"
-INSTALL_JOB_NAME = "pixels_install"
+INSTALL_JOB_NAME = "Pixels Install"  # job display name in resources/install-job.yml
 STOW_JOB_NAME = "pixels-dicomweb-gateway_stow_processor"
 MODEL_NAME = "monai_pixels_model"
 SYNCED_TABLE_NAME = "instance_paths"  # catalog.schema.instance_paths
@@ -109,7 +109,7 @@ def discover(ws: WorkspaceClient, catalog: str, schema: str, volume: str) -> dic
         pass
 
     # Jobs (STOW + install) — match by suffix to catch dev-prefixed names
-    # like "[dev <user>] pixels_install"
+    # like "[dev <user>] Pixels Install"
     for j in ws.jobs.list():
         name = j.settings.name if j.settings else ""
         if not name:
