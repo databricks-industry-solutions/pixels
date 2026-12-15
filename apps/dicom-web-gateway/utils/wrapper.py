@@ -11,6 +11,8 @@ Authorization is handled by the ``DatabricksSQLClient`` which supports
 both App auth and User (OBO) auth.
 """
 
+import base64
+import binascii
 import os
 import threading
 import time
@@ -39,10 +41,13 @@ from .dicom_io import (
     get_file_part_local,
     progressive_streamer,
     stream_file,
+    wait_event,
 )
 from .dicom_tags import filter_dicom_json, format_dicomweb_response
 from .queries import (
+    METADATA_INLINE_BINARY_MAX,
     build_all_series_query,
+    build_bulkdata_query,
     build_instance_path_query,
     build_instances_query,
     build_series_instance_paths_query,
@@ -66,6 +71,43 @@ _ENABLE_WADO_SERIES_PRIMING = os.environ.get(
 # Keep this short to avoid turning pending prefetches into multi-second tail
 # latency spikes under concurrency bursts.
 _WADO_PREFETCH_WAIT_S = float(os.environ.get("PIXELS_WADO_PREFETCH_WAIT_S", "0.05"))
+
+# WADO-RS metadata streaming: rows fetched per Arrow batch, and instances
+# joined per yielded chunk (each chunk is one threadpool hop).
+_METADATA_FETCH_BATCH_ROWS = 256
+_METADATA_INSTANCES_PER_CHUNK = 64
+
+
+def _stream_metadata_array(
+    first_row: list[Any],
+    row_stream: Iterator[list[Any]],
+    label: str,
+    relative_to: str = "series",
+) -> Iterator[str]:
+    """Yield a JSON array of filtered ``meta`` objects in batched chunks.
+
+    *relative_to* (``"series"`` or ``"study"``) is the level of the metadata
+    request, which BulkDataURIs are relative to.
+
+    Closes *row_stream* on exit so an aborted response releases the cursor
+    immediately instead of at garbage collection.
+    """
+    count = 1
+    parts = ["[\n", filter_dicom_json(first_row[0], METADATA_INLINE_BINARY_MAX, relative_to)]
+    try:
+        for row in row_stream:
+            if row and row[0]:
+                parts.append(",\n")
+                parts.append(filter_dicom_json(row[0], METADATA_INLINE_BINARY_MAX, relative_to))
+                count += 1
+                if count % _METADATA_INSTANCES_PER_CHUNK == 0:
+                    yield "".join(parts)
+                    parts = []
+        parts.append("\n]")
+        yield "".join(parts)
+    finally:
+        row_stream.close()
+    logger.info(f"WADO-RS: streamed {count} {label} records")
 
 
 # ---------------------------------------------------------------------------
@@ -193,9 +235,13 @@ class DICOMwebDatabricksWrapper:
         """Execute a parameterized query via the SQL client."""
         return self._sql.execute(sql, parameters=params, user_token=self._token)
 
-    def _query_stream(self, sql: str, params: dict[str, Any] | None = None) -> Iterator[list[Any]]:
+    def _query_stream(
+        self, sql: str, params: dict[str, Any] | None = None, batch_size: int = 10_000
+    ) -> Iterator[list[Any]]:
         """Execute a parameterized query and return a lazy row iterator."""
-        return self._sql.execute_stream(sql, parameters=params, user_token=self._token)
+        return self._sql.execute_stream(
+            sql, parameters=params, user_token=self._token, batch_size=batch_size
+        )
 
     # ------------------------------------------------------------------
     # QIDO-RS — search
@@ -530,27 +576,16 @@ class DICOMwebDatabricksWrapper:
             study_instance_uid,
             series_instance_uid,
         )
-        row_stream = self._query_stream(query, params)
+        row_stream = self._query_stream(query, params, batch_size=_METADATA_FETCH_BATCH_ROWS)
 
         # Peek at first row — raise 404 before streaming starts so the
         # HTTP status code is still correct.
         first_row = next(row_stream, None)
         if first_row is None or not first_row[0]:
+            row_stream.close()
             raise HTTPException(status_code=404, detail="Series not found or no instances")
 
-        def _json_chunks() -> Iterator[str]:
-            count = 1
-            yield "[\n"
-            yield filter_dicom_json(first_row[0])
-            for row in row_stream:
-                if row and row[0]:
-                    yield ",\n"
-                    yield filter_dicom_json(row[0])
-                    count += 1
-            yield "\n]"
-            logger.info(f"WADO-RS: streamed {count} metadata records")
-
-        return _json_chunks()
+        return _stream_metadata_array(first_row, row_stream, "metadata")
 
     @timing_decorator
     def retrieve_study_metadata(
@@ -567,25 +602,51 @@ class DICOMwebDatabricksWrapper:
             self._table,
             study_instance_uid,
         )
-        row_stream = self._query_stream(query, params)
+        row_stream = self._query_stream(query, params, batch_size=_METADATA_FETCH_BATCH_ROWS)
 
         first_row = next(row_stream, None)
         if first_row is None or not first_row[0]:
+            row_stream.close()
             raise HTTPException(status_code=404, detail="Study not found or no instances")
 
-        def _json_chunks() -> Iterator[str]:
-            count = 1
-            yield "[\n"
-            yield filter_dicom_json(first_row[0])
-            for row in row_stream:
-                if row and row[0]:
-                    yield ",\n"
-                    yield filter_dicom_json(row[0])
-                    count += 1
-            yield "\n]"
-            logger.info(f"WADO-RS: streamed {count} study metadata records")
+        return _stream_metadata_array(first_row, row_stream, "study metadata", "study")
 
-        return _json_chunks()
+    @timing_decorator
+    def retrieve_bulkdata(
+        self,
+        study_instance_uid: str,
+        series_instance_uid: str,
+        sop_instance_uid: str,
+        tag_path: str,
+    ) -> bytes:
+        """
+        WADO-RS: return the raw bytes of one bulkdata element.
+
+        Serves the ``BulkDataURI`` references emitted by the metadata routes
+        for oversized ``InlineBinary`` values.  *tag_path* is a tag, or a
+        ``{sq_tag}/{item_index}/{tag}…`` path for elements nested in sequences.
+        """
+        try:
+            query, params = build_bulkdata_query(
+                self._table,
+                study_instance_uid,
+                series_instance_uid,
+                sop_instance_uid,
+                tag_path,
+            )
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid bulkdata tag path")
+        rows = self._query(query, params)
+        if not rows or not rows[0][0]:
+            raise HTTPException(status_code=404, detail="Bulkdata not found")
+        try:
+            return base64.b64decode(rows[0][0])
+        except (binascii.Error, ValueError):
+            logger.error(f"WADO-RS: invalid base64 bulkdata for {sop_instance_uid}/{tag_path}")
+            raise HTTPException(
+                status_code=500,
+                detail="Internal server error -- check gateway logs for details",
+            )
 
     @timing_decorator
     def retrieve_instance(
@@ -647,6 +708,7 @@ class DICOMwebDatabricksWrapper:
         series_instance_uid: str,
         sop_instance_uid: str,
         frame_numbers: List[int],
+        cancel: threading.Event | None = None,
     ) -> tuple[Iterator[bytes], str]:
         """
         Retrieve specific frames using progressive streaming with
@@ -670,6 +732,9 @@ class DICOMwebDatabricksWrapper:
 
         Args:
             frame_numbers: 1-indexed frame numbers (per DICOMweb spec).
+            cancel: Set by the caller when the client disconnects; blocked
+                waits in the generator then stop instead of holding a thread
+                until their timeout.
 
         Returns:
             ``(frame_generator, transfer_syntax_uid)``
@@ -705,6 +770,7 @@ class DICOMwebDatabricksWrapper:
             filename,
             token,
             frame_numbers,
+            cancel,
         )
 
     @timing_decorator
@@ -947,6 +1013,7 @@ class DICOMwebDatabricksWrapper:
         filename: str,
         token: str,
         frame_numbers: List[int],
+        cancel: threading.Event | None = None,
     ) -> tuple[Iterator[bytes], str]:
         """
         Serve frames via progressive streaming (tier 3 — cache miss).
@@ -1049,7 +1116,7 @@ class DICOMwebDatabricksWrapper:
                 t0 = time.time()
 
                 # Wait for this frame's offset to be discovered
-                frame_meta = state.wait_for_frame(frame_idx, timeout=120.0)
+                frame_meta = state.wait_for_frame(frame_idx, timeout=120.0, cancel=cancel)
                 if frame_meta is None:
                     raise HTTPException(
                         status_code=404,
@@ -1063,7 +1130,7 @@ class DICOMwebDatabricksWrapper:
                 # Try inline capture first (zero extra I/O)
                 slot = capture_slots.get(frame_idx)
                 if slot is not None:
-                    slot.ready.wait(timeout=120.0)
+                    wait_event(slot.ready, 120.0, cancel)
                     if slot.data is not None:
                         logger.debug(
                             f"frame {fn} from inline capture: "
