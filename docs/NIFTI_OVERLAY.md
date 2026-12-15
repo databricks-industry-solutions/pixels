@@ -47,13 +47,14 @@ Key properties:
 | Discovery            | `GET /api/dicomweb/nifti/related?study=...&series=...`                     |
 | Retrieval            | `GET /api/dicomweb/nifti/fetch?study=...&series=...&id=...`                |
 | Auth                 | Same OBO chain as QIDO/WADO — UC ACLs apply on both Delta table and Volume |
-| Feature gate         | `NIFTI_SEGMENTATION_TABLE` env var (set by the install widget)             |
+| Feature gate         | `NIFTI_SEGMENTATION_TABLE` env var; empty disables (see §11)               |
 | Append-only contract | New rows for every change; existing rows are never UPDATED or DELETED      |
 | Liquid clustering    | `CLUSTER BY (study_instance_uid, series_instance_uid)`                     |
 
 
-When the feature gate is unset, both routes return HTTP 404 with a clear
-"feature disabled" detail and the rest of the gateway is unaffected.
+When `NIFTI_SEGMENTATION_TABLE` is set to an empty string, both routes return
+HTTP 404 with a clear "feature disabled" detail and the rest of the gateway is
+unaffected.
 
 ---
 
@@ -249,7 +250,7 @@ Both delegate to `utils/handlers/_nifti.py`. The handler module:
 
 | Step | Function                                            | Notes                                                                                                   |
 | ---- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| 1    | `_resolve_table()`                                  | Reads `NIFTI_SEGMENTATION_TABLE`; raises HTTP 404 if unset (feature gate)                               |
+| 1    | `_resolve_table()`                                  | Picks the table (§11, *Table resolution*); raises HTTP 404 when the routes are disabled                 |
 | 2    | `resolve_user_token(request)` (OBO)                 | Same precedence as QIDO: `X-Forwarded-Access-Token` -> `X-Pixels-User-Token` -> `Authorization: Bearer` |
 | 3    | `build_find_for_series` / `build_resolve_for_fetch` | Parameterized SQL via `IDENTIFIER()` clause for the table name                                          |
 | 4    | `DatabricksSQLClient.execute`                       | Same pooled connection class used by every other DICOMweb route                                         |
@@ -342,7 +343,7 @@ Errors:
 | Status | When                                                                                                                                             |
 | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 401    | OBO mode and no usable token in `X-Forwarded-Access-Token`, `X-Pixels-User-Token`, or `Authorization: Bearer`                                    |
-| 404    | Feature disabled (`NIFTI_SEGMENTATION_TABLE` unset), or no row matches `(study, series, id)`, or the UC Volume returns 404 for the resolved path |
+| 404    | Feature disabled (`NIFTI_SEGMENTATION_TABLE` set to empty, or no usable table), or no row matches `(study, series, id)`, or the UC Volume returns 404 for the resolved path |
 | 502    | SQL execution failed, or the Files API returned a non-2xx response                                                                               |
 
 
@@ -504,7 +505,7 @@ succeeded.
 
 | Variable                   | Default | Description                                                                               |
 | -------------------------- | ------- | ----------------------------------------------------------------------------------------- |
-| `nifti_segmentation_table` | `""`    | Optional UC Delta table for NIfTI overlay metadata. Empty disables the `/nifti/*` routes. |
+| `nifti_segmentation_table` | `${catalog}.${schema}.nifti_segmentations` | UC Delta table for NIfTI overlay metadata. Set to `""` to disable the `/nifti/*` routes. |
 
 
 Override on the CLI like any other bundle variable:
@@ -534,9 +535,9 @@ The `deploy_gateway` task has a per-run override widget:
 7.0 (optional) UC Delta table for NIfTI segmentation overlays — leave empty to disable /nifti routes
 ```
 
-When non-empty the value is substituted into `app.yml` as
-`NIFTI_SEGMENTATION_TABLE`; when empty the placeholder is left in
-`app.yml` and `_resolve_table()` returns 404 on every request.
+The value is substituted into `app.yml` as `NIFTI_SEGMENTATION_TABLE`. When
+it's empty, the gateway gets an empty `NIFTI_SEGMENTATION_TABLE` and
+`_resolve_table()` returns 404 on every request.
 
 ### Gateway env vars (`apps/dicom-web-gateway/app-config.yml`)
 
@@ -549,10 +550,31 @@ env:
 
 | Variable                   | Required by NIfTI feature | Notes                                                     |
 | -------------------------- | ------------------------- | --------------------------------------------------------- |
-| `NIFTI_SEGMENTATION_TABLE` | yes                       | Empty / unset disables the routes                         |
+| `NIFTI_SEGMENTATION_TABLE` | no                        | Empty disables the routes; unset falls back to the name derived from `DATABRICKS_PIXELS_TABLE` |
 | `DATABRICKS_WAREHOUSE_ID`  | yes                       | Same warehouse used by the rest of the gateway            |
 | `DICOMWEB_USE_USER_AUTH`   | optional                  | `true` (default) for OBO; `false` for SP                  |
 | `DATABRICKS_HOST`          | derived                   | Resolved from the SDK `Config`; explicit override allowed |
+
+
+### Table resolution
+
+`utils/nifti_config.py` picks the table for each request. Highest precedence first:
+
+1. `NIFTI_SEGMENTATION_TABLE` set to an empty string: the routes are disabled,
+   whatever else is set.
+2. A `pixels_table` cookie naming a table *other than* `DATABRICKS_PIXELS_TABLE`
+   (multi-table mode, set from the viewer's home page; names are compared
+   ignoring case and backticks): the
+   `{catalog}.{schema}.nifti_segmentations` table next to the cookie's table.
+3. `NIFTI_SEGMENTATION_TABLE` naming a table: that table.
+4. `DATABRICKS_PIXELS_TABLE`: the `{catalog}.{schema}.nifti_segmentations`
+   table next to it. This also covers gateways where `NIFTI_SEGMENTATION_TABLE`
+   isn't set.
+
+Invalid table names are skipped and the next rule applies. With nothing usable,
+the routes are disabled. The bundle default for `nifti_segmentation_table` is
+the same name rule 4 derives, so default installs resolve the same table either
+way. The decision is unit-tested in `tests/apps/test_nifti_gate.py`.
 
 
 ### OHIF viewer (`apps/dicom-web/ohif/app-config.js`)
@@ -587,17 +609,17 @@ the backend routes.
 
 ## 12. Deployment
 
-The feature is **opt-in**: a fresh install with no extra flags deploys
-the table DDL alongside the rest of the schema but leaves the gateway
-routes disabled.
+The routes are **on by default**: `init_schema` creates
+`{catalog}.{schema}.nifti_segmentations`, and `nifti_segmentation_table`
+defaults to that name. The routes return empty results until an ingest
+pipeline writes rows. The OHIF panel is controlled separately (step 5).
 
 ### Step-by-step
 
-1. **Create the table.** Apply
-  `src/dbx/pixels/resources/sql/CREATE_NIFTI_SEGMENTATIONS.sql` against
-   your `{catalog}.{schema}` (a future `init-schema.ipynb` revision will
-   automate this; today it is a one-off).
-2. **Set the bundle variable.** Either pass on the CLI or override in
+1. **Create the table** (custom table names only). `init_schema` already
+   creates the default table. For another name, apply
+   `src/dbx/pixels/resources/sql/CREATE_NIFTI_SEGMENTATIONS.sql` yourself.
+2. **Set the bundle variable** (custom table names only). Either pass on the CLI or override in
   `targets.yml`:
 3. **Run the install job.** `deploy_gateway` picks up the parameter,
   substitutes it into `app.yml`, and prints either:
@@ -670,7 +692,7 @@ bind parameters; the table identifier flows through the
 
 | Symptom                                                                                  | Likely cause                                                                                                 | Fix                                                                                                                         |
 | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
-| `404 NIfTI overlay routes are disabled (NIFTI_SEGMENTATION_TABLE is not configured ...)` | Bundle variable empty or widget left blank                                                                   | Re-run `deploy_gateway` with `nifti_segmentation_table` set                                                                 |
+| `404 NIfTI overlay routes are disabled (NIFTI_SEGMENTATION_TABLE is set to empty)`        | Bundle variable set to `""` or widget left blank                                                             | Re-run `deploy_gateway` with `nifti_segmentation_table` set                                                                 |
 | `404 No overlay with id=... under study=... series=...`                                  | Row missing or `(study, series, id)` mismatch                                                                | Confirm the row exists in the Delta table; remember `id` alone is unique but the query requires the cluster keys            |
 | `404` from `/nifti/fetch` even though `/nifti/related` returns rows                      | UC Volume ACL denies the calling identity, or the row's `path` is stale                                      | Grant `READ VOLUME` on the relevant Volume; verify the file exists                                                          |
 | `502 Upstream Files API error`                                                           | Files API returned a non-2xx (e.g. transient 5xx, missing scope)                                             | Confirm `user_api_scopes` includes `files.files`; check workspace status                                                    |

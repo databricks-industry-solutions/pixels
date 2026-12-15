@@ -119,6 +119,12 @@ setup(
             "pytest==8.3.4",
             "pytest-cov==4.1.0",
             "pytest-mock==3.14.0",
+            # Tests of app code (gateway, viewer middleware) that run without a workspace.
+            # fastapi, httpx and psutil pins match apps/dicom-web-gateway/requirements.txt.
+            "fastapi==0.115.12",
+            "httpx==0.28.1",
+            "pytest-asyncio==0.25.3",
+            "psutil==6.1.1",
             "build==1.5.0",
         ],
     },

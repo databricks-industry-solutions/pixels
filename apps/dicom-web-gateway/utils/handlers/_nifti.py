@@ -17,9 +17,11 @@ exactly. In OBO mode the user's forwarded access token is propagated to
 both the SQL warehouse and the Files API so Unity Catalog ACLs on the
 Delta table and the UC Volume apply uniformly.
 
-Feature gate: activated when the request carries a ``pixels_table`` cookie
-(multi-table mode), ``DATABRICKS_PIXELS_TABLE`` is configured, or
-``NIFTI_SEGMENTATION_TABLE`` is set. When none are available (or when
+Feature gate: see :mod:`utils.nifti_config`. Setting ``NIFTI_SEGMENTATION_TABLE``
+to an empty string disables both routes. Otherwise the table comes from a
+``pixels_table`` cookie naming a non-default table (multi-table mode), then
+``NIFTI_SEGMENTATION_TABLE``, then the name derived from
+``DATABRICKS_PIXELS_TABLE``. When the routes are disabled (or when
 ``DATABRICKS_WAREHOUSE_ID`` is missing) both handlers raise
 :class:`fastapi.HTTPException` so the gateway is functionally a no-op for
 callers that haven't onboarded the feature.
@@ -36,6 +38,7 @@ from databricks.sdk.core import Config as _DBXConfig
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
+from ..nifti_config import resolve_nifti_table
 from ..queries_nifti import (
     FIND_FOR_SERIES_COLUMNS,
     RESOLVE_FOR_FETCH_COLUMNS,
@@ -54,7 +57,6 @@ logger = logging.getLogger("DICOMweb.Gateway")
 _FILES_API_PREFIX = "/api/2.0/fs/files"
 _FILES_API_TIMEOUT_S = 300
 _FILES_API_CHUNK_BYTES = 65_536
-_DEFAULT_NIFTI_TABLE_NAME = "nifti_segmentations"
 
 
 # ---------------------------------------------------------------------------
@@ -62,44 +64,43 @@ _DEFAULT_NIFTI_TABLE_NAME = "nifti_segmentations"
 # ---------------------------------------------------------------------------
 
 
-def _derive_nifti_table(pixels_table: str) -> str:
-    """Convert ``catalog.schema.table`` into ``catalog.schema.nifti_segmentations``."""
-    validate_table_name(pixels_table)
-    catalog, schema, _ = pixels_table.split(".", 2)
-    return f"{catalog}.{schema}.{_DEFAULT_NIFTI_TABLE_NAME}"
+def _is_valid_table(name: str) -> bool:
+    """``True`` when *name* is a well-formed ``catalog.schema.table``."""
+    try:
+        validate_table_name(name)
+    except ValueError:
+        return False
+    return True
 
 
 def _resolve_table(request: Request) -> str:
-    """Return the effective Delta table; HTTP 404 when feature disabled."""
-    cookie_pixels_table = request.cookies.get("pixels_table", "").strip()
-    env_pixels_table = os.getenv("DATABRICKS_PIXELS_TABLE", "").strip()
+    """Return the effective Delta table; HTTP 404 when the routes are disabled.
 
-    for source, pixels_table in (
-        ("pixels_table cookie", cookie_pixels_table),
-        ("DATABRICKS_PIXELS_TABLE", env_pixels_table),
-    ):
-        if not pixels_table:
-            continue
-        try:
-            return _derive_nifti_table(pixels_table)
-        except ValueError:
-            logger.warning(
-                "NIfTI overlay: invalid %s '%s'; trying next table source",
-                source,
-                pixels_table,
-            )
+    See :mod:`utils.nifti_config` for the precedence between the
+    ``NIFTI_SEGMENTATION_TABLE`` setting, the ``pixels_table`` cookie, and
+    ``DATABRICKS_PIXELS_TABLE``.
+    """
+    cookie_table = request.cookies.get("pixels_table", "")
+    nifti_setting = os.environ.get("NIFTI_SEGMENTATION_TABLE")  # None when unset
+    if cookie_table.strip() and not _is_valid_table(cookie_table.strip()):
+        logger.warning("NIfTI overlay: ignoring invalid pixels_table cookie '%s'", cookie_table)
+    if nifti_setting and nifti_setting.strip() and not _is_valid_table(nifti_setting.strip()):
+        logger.warning(
+            "NIfTI overlay: ignoring invalid NIFTI_SEGMENTATION_TABLE '%s'", nifti_setting
+        )
 
-    table = os.getenv("NIFTI_SEGMENTATION_TABLE", "").strip()
-    if not table:
+    resolution = resolve_nifti_table(
+        cookie_table=cookie_table,
+        pixels_table=os.getenv("DATABRICKS_PIXELS_TABLE", ""),
+        nifti_setting=nifti_setting,
+        is_valid=_is_valid_table,
+    )
+    if resolution.table is None:
         raise HTTPException(
             status_code=404,
-            detail=(
-                "NIfTI overlay routes are disabled "
-                "(no pixels_table cookie, DATABRICKS_PIXELS_TABLE, "
-                "or NIFTI_SEGMENTATION_TABLE is configured)"
-            ),
+            detail=f"NIfTI overlay routes are disabled ({resolution.reason})",
         )
-    return table
+    return resolution.table
 
 
 def _resolve_token(request: Request) -> str:

@@ -7,13 +7,43 @@ falls back to ``index.html`` for asset requests.
 """
 
 import gzip
+import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from dbx.pixels.common.middleware import DBStaticFiles
+
+@contextmanager
+def _placeholder_databricks_credentials():
+    """Placeholder credentials, so the import below works without a workspace.
+
+    ``dbx.pixels.common`` builds a Databricks SDK ``Config()`` at import time. These
+    tests never call Databricks, and a ``Config`` with a host and token makes no
+    network calls. The environment is restored afterwards.
+    """
+    names = ("DATABRICKS_HOST", "DATABRICKS_TOKEN", "DATABRICKS_CONFIG_PROFILE")
+    saved = {name: os.environ.get(name) for name in names}
+    os.environ.pop("DATABRICKS_CONFIG_PROFILE", None)
+    os.environ["DATABRICKS_HOST"] = "https://placeholder.invalid"
+    os.environ["DATABRICKS_TOKEN"] = "placeholder"
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+try:
+    from dbx.pixels.common.middleware import DBStaticFiles
+except ValueError:  # no usable Databricks credentials in this environment
+    with _placeholder_databricks_credentials():
+        from dbx.pixels.common.middleware import DBStaticFiles
 
 _OHIF_ROOT = Path(__file__).resolve().parents[2] / "apps" / "dicom-web" / "ohif"
 _OHIF_ORT = _OHIF_ROOT / "ort"

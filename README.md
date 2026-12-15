@@ -218,7 +218,7 @@ OHIF Viewer and MONAILabel auto-segmentation are deployed by the DAB install job
 - **`pixels-dicomweb` app** — OHIF viewer + MONAI proxy + measurements/segmentations export to UC Volume (`/ohif/exports/`)
 - **`pixels-dicomweb-gateway` app** — DICOMweb QIDO/WADO/STOW server backed by Lakebase, plus optional NIfTI segmentation overlay routes
 - **`pixels-monai-uc` model serving endpoint** — Vista3D / MONAILabel inference on Databricks-managed GPU
-- **NIfTI segmentation overlay** (optional) — gateway exposes `GET /api/dicomweb/nifti/{related,fetch}` over a Delta-table-backed registry of `.nii.gz` masks; the OHIF viewer ships an `@ohif/extension-nifti-segmentation` panel that lists, fetches, aligns, and injects them as labelmaps. Enable by setting the `nifti_segmentation_table` bundle variable.
+- **NIfTI segmentation overlay** (optional) — gateway exposes `GET /api/dicomweb/nifti/{related,fetch}` over a Delta-table-backed registry of `.nii.gz` masks; the OHIF viewer ships an `@ohif/extension-nifti-segmentation` panel that lists, fetches, aligns, and injects them as labelmaps. The routes are on by default; set the `nifti_segmentation_table` bundle variable to `""` to turn them off, or to another table name.
 
 See [docs/INSTALL.md](docs/INSTALL.md) for deployment, [docs/DICOMWEB.md](docs/DICOMWEB.md) for the DICOMweb apps architecture and operations guide, and [docs/NIFTI_OVERLAY.md](docs/NIFTI_OVERLAY.md) for the NIfTI overlay feature.
 
