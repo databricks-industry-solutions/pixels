@@ -2,30 +2,58 @@ import copy
 import datetime
 import hashlib
 import os
-import re
 import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from typing import Callable
 
 import numpy as np
+import numpy.typing as npt
 import pydicom
-from pydicom.dataset import FileDataset
 from pydicom import dcmread
+from pydicom.dataset import Dataset, FileDataset
 from pydicom.pixels import as_pixel_options, pixel_array
 from pydicom.tag import Tag
-
-from typing import Dict, List
+from pydicom.uid import UID
 
 from dbx.pixels.dicom.dicom_utils import remove_dbfs_prefix
 from dbx.pixels.logging import LoggerProvider
 
 logger = LoggerProvider("DicomRedactorUtils")
 
-def get_frame(file_path: str, frame_index: int = 0):
+
+def _cleanup_temp_files(fragment_list: dict) -> None:
+    """Clean up temporary files created during redaction processing."""
+    for temp_file_path in fragment_list.values():
+        try:
+            if temp_file_path and os.path.exists(temp_file_path):
+                os.unlink(temp_file_path)
+                logger.debug(f"Cleaned up temp file: {temp_file_path}")
+        except OSError as e:
+            logger.warning(f"Failed to clean up temp file {temp_file_path}: {e}")
+
+
+def _write_temp_frame(frame_index: int, frame: npt.NDArray) -> str:
+    """Write the raw frame bytes to a temporary file and return its path."""
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".bin") as temp_file:
+        temp_file.write(frame.tobytes())
+        logger.debug(f"Frame {frame_index} written to temp file: {temp_file.name}")
+        return temp_file.name
+
+
+def get_frame(file_path: str, frame_index: int = 0) -> npt.NDArray:
     """
-    Returns the frame at the given index. If the dataset has only one frame, returns the original dataset.
+    Retrieve pixel data for a specific frame from a DICOM file.
+
     Only that frame is read from disk (pixel_array on the path), so memory stays at one frame even for
     large uncompressed multiframe files and when frames are processed in parallel.
+
+    Args:
+        file_path: Path to the DICOM file
+        frame_index: Zero-based index of the frame to retrieve (default: 0)
+
+    Returns:
+        NumPy array: Pixel data for the requested frame, in native byte order
     """
     path = remove_dbfs_prefix(file_path)
     hdr = dcmread(path, stop_before_pixels=True)
@@ -37,7 +65,7 @@ def get_frame(file_path: str, frame_index: int = 0):
     return arr.astype(arr.dtype.newbyteorder("="), copy=False)
 
 
-def black_value(ds, frame):
+def black_value(ds: Dataset, frame: npt.NDArray):
     """Value that displays as black for the dataset's photometric interpretation.
     Frames come from get_frame, so YBR data is already RGB (0 is black)."""
     photometric = ds.get("PhotometricInterpretation", "")
@@ -48,20 +76,52 @@ def black_value(ds, frame):
     return 0
 
 
-def redact_frame(frame, redaction, fill=0):
-    """Fill the rectangle (inclusive corners, any corner order) with `fill`."""
-    (xa, ya) = redaction["imagePixelCoordinates"]["topLeft"]
-    (xb, yb) = redaction["imagePixelCoordinates"]["bottomRight"]
+def redact_frame(frame: npt.NDArray, redaction: dict, fill=0) -> npt.NDArray:
+    """
+    Fill the rectangle (inclusive corners, any corner order) with `fill`.
+
+    Args:
+        frame: NumPy array representing the pixel data of the frame
+        redaction: Dictionary containing redaction coordinates with structure:
+            {
+                "imagePixelCoordinates": {
+                    "topLeft": [x_min, y_min],
+                    "bottomRight": [x_max, y_max]
+                }
+            }
+        fill: Pixel value written in the rectangle (default: 0)
+
+    Returns:
+        NumPy array: The frame with the redacted region filled
+    """
+    xa, ya = redaction["imagePixelCoordinates"]["topLeft"]
+    xb, yb = redaction["imagePixelCoordinates"]["bottomRight"]
     x0, x1 = sorted((int(xa), int(xb)))
     y0, y1 = sorted((int(ya), int(yb)))
-    frame[max(y0, 0) : y1 + 1, max(x0, 0) : x1 + 1] = fill
+    # Clamp the stop too: a negative stop would count from the end of the axis.
+    frame[max(y0, 0) : max(y1 + 1, 0), max(x0, 0) : max(x1 + 1, 0)] = fill
     return frame
 
 
-def frame_iterator(file_path: str, some_fn, executor_type: str = "threadpool", max_frames: int = 0, **kwargs):
+def frame_iterator(
+    file_path: str,
+    some_fn: Callable,
+    executor_type: str = "threadpool",
+    max_frames: int = 0,
+    **kwargs,
+) -> dict:
     """
-    Global redaction applies to all frames in the dataset.
-    Iterates for each frame in parallel and applies one redaction at a time to the frame.
+    Run `some_fn(frame_index=..., file_path=..., **kwargs)` for each frame in parallel.
+
+    Args:
+        file_path: Path to the DICOM file
+        some_fn: Function applied to each frame
+        executor_type: "threadpool" or "processpool" (default: "threadpool")
+        max_frames: Process at most this many frames; 0 or less processes all frames
+        **kwargs: Extra keyword arguments passed to `some_fn`
+
+    Returns:
+        dict: Mapping of frame indices to the result of `some_fn`
     """
     file_path = remove_dbfs_prefix(file_path)
     ds = dcmread(file_path, stop_before_pixels=True)  # header only: frames are read one at a time
@@ -73,15 +133,18 @@ def frame_iterator(file_path: str, some_fn, executor_type: str = "threadpool", m
         max_frames = min(num_frames, max_frames)
 
     if num_frames > 0:
-        if "thread" in executor_type.lower():
-            exec = ThreadPoolExecutor()
-        elif "process" in executor_type.lower():
+        if "process" in executor_type.lower():
             exec = ProcessPoolExecutor()
         else:
-            logger.warn(f"Invalid executor type: {executor_type}. Defaults to ThreadPoolExecutor")
+            if "thread" not in executor_type.lower():
+                logger.warning(
+                    f"Invalid executor type: {executor_type}. Defaults to ThreadPoolExecutor"
+                )
+            exec = ThreadPoolExecutor()
         with exec as executor:
             future_to_idx = {
-                executor.submit(some_fn, frame_index=idx, file_path=file_path, **kwargs):idx for idx in range(max_frames)
+                executor.submit(some_fn, frame_index=idx, file_path=file_path, **kwargs): idx
+                for idx in range(max_frames)
             }
             for future in as_completed(future_to_idx):
                 idx = future_to_idx[future]
@@ -90,21 +153,24 @@ def frame_iterator(file_path: str, some_fn, executor_type: str = "threadpool", m
         results[0] = some_fn(**kwargs)
     return results
 
-  
-def merge_results_from_frame_iterator(frame_iterator_output):
+
+def merge_results_from_frame_iterator(frame_iterator_output: dict) -> dict:
     """
     Extends the frame_iterator_output[0] with frame_iterator_output[i] such that it resembles redaction_json
     """
     redaction_json_all_frames = frame_iterator_output[0]
-    for k,v in frame_iterator_output.items():
+    for k, v in frame_iterator_output.items():
         if k > 0:
-            paths = redaction_json_all_frames['frameRedactions']
+            paths = redaction_json_all_frames["frameRedactions"]
             for path in paths:
-                redaction_json_all_frames['frameRedactions'][path].extend(v['frameRedactions'][path])
+                redaction_json_all_frames["frameRedactions"][path].extend(
+                    v["frameRedactions"][path]
+                )
     return redaction_json_all_frames
 
 
-def handle_frame_global_redact(frame_index, file_path, redaction_json):
+def handle_frame_global_redact(frame_index: int, file_path: str, redaction_json: dict) -> str:
+    """Apply every global redaction to one frame and return the temp file holding the result."""
     file_path = remove_dbfs_prefix(file_path)
     ds = dcmread(file_path, stop_before_pixels=True)  # header only: frames are read one at a time
     frame = get_frame(file_path, frame_index)
@@ -115,27 +181,60 @@ def handle_frame_global_redact(frame_index, file_path, redaction_json):
         )
         frame = redact_frame(frame, global_redaction, fill)
 
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".bin") as temp_file:
-        temp_file.write(frame.tobytes())
-        logger.debug(f"Frame {frame_index} written to temp file: {temp_file.name}")
-        return temp_file.name
-        
+    return _write_temp_frame(frame_index, frame)
 
-def handle_global_redaction(file_path, redaction_json):
+
+def handle_global_redaction(file_path: str, redaction_json: dict) -> dict:
     """
-    Global redaction applies to all frames in the dataset.
-    Iterates for each frame in parallel and applies one redaction at a time to the frame.
+    Apply global redactions to all frames in a DICOM file.
+
+    Global redactions are applied to every frame (e.g., for removing a watermark or logo that
+    appears on all frames). Frames are processed in parallel, one frame in memory per worker.
+
+    Args:
+        file_path: Path to the DICOM file
+        redaction_json: Dictionary containing redaction instructions with structure:
+            {
+                "globalRedactions": [
+                    {
+                        "annotationUID": str,
+                        "imagePixelCoordinates": {
+                            "topLeft": [x, y],
+                            "bottomRight": [x, y]
+                        }
+                    },
+                    ...
+                ]
+            }
+
+    Returns:
+        dict: Mapping of frame indices to temporary file paths containing
+              the redacted frame pixel data
     """
-    if "globalRedactions" in redaction_json and (len(redaction_json["globalRedactions"])!= 0):
+    if "globalRedactions" in redaction_json and len(redaction_json["globalRedactions"]) != 0:
         return frame_iterator(file_path, handle_frame_global_redact, redaction_json=redaction_json)
     else:
         return {}
-    
 
-def handle_frame_redact(frame_index, file_path, frame_redaction, dtype, shape, fragment_list: Dict={}):
-    if not fragment_list:
+
+def handle_frame_redact(
+    frame_index: int,
+    file_path: str,
+    frame_redaction: list,
+    dtype: np.dtype,
+    shape: tuple,
+    fragment_list: dict | None = None,
+) -> str | None:
+    """
+    Apply the frame-specific redactions that target `frame_index`.
+
+    Starts from the frame already in `fragment_list` (e.g. globally redacted) when present.
+
+    Returns:
+        str | None: Temp file path with the redacted frame, or None if no redaction targets the frame
+    """
+    if fragment_list is None:
         fragment_list = {}
-        logger.warn("fragment_list should not be None but at least an empty dict {}")
 
     file_path = remove_dbfs_prefix(file_path)
     ds = dcmread(file_path, stop_before_pixels=True)  # header only: frames are read one at a time
@@ -148,64 +247,88 @@ def handle_frame_redact(frame_index, file_path, frame_redaction, dtype, shape, f
                 f"Redacting frame {frame_index} with redaction {redaction['annotationUID']}"
             )
             if frame is None:
-                if frame_index not in fragment_list:
-                    frame = get_frame(file_path, frame_index)
-                else:
+                if fragment_list.get(frame_index):
                     logger.info(f"Reading {fragment_list[frame_index]}")
                     with open(fragment_list[frame_index], "rb") as buf:
-                        frame = copy.deepcopy(
-                            np.frombuffer(buf.read(), dtype=dtype).reshape(shape)
-                        )
+                        frame = copy.deepcopy(np.frombuffer(buf.read(), dtype=dtype).reshape(shape))
+                else:
+                    frame = get_frame(file_path, frame_index)
             frame = redact_frame(frame, redaction, black_value(ds, frame))
 
-    if frame is not None:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".bin") as temp_file:
-            temp_file.write(frame.tobytes())
-            logger.info(f"Frame {frame_index} written to temp file: {temp_file.name}")
-            return temp_file.name
-    else:
-        logger.warn(f"frame is None. Nothing to output")
+    if frame is None:
         return None
+    return _write_temp_frame(frame_index, frame)
 
 
-def handle_frame_redaction(file_path: str, redaction_json, dtype, shape, fragment_list: Dict={}):
+def handle_frame_redaction(
+    file_path: str,
+    redaction_json: dict,
+    dtype: np.dtype,
+    shape: tuple,
+    fragment_list: dict | None = None,
+) -> dict:
     """
-    Frame redaction will be applied to
+    Apply frame-specific redactions to individual frames in a DICOM file.
+
+    Redactions are applied only to the frames listed in the redaction JSON, on top of frames
+    already processed by previous steps (e.g. global redactions) in `fragment_list`.
+
+    Args:
+        file_path: Path to the DICOM file
+        redaction_json: Dictionary containing redaction instructions with frameRedactions
+        dtype: NumPy dtype for frame pixel data
+        shape: Shape tuple for frame pixel data
+        fragment_list: Optional dict mapping frame indices to temp file paths from
+                       previous processing steps. Defaults to None (empty dict).
+
+    Returns:
+        dict: Updated fragment_list mapping frame indices to temp file paths
     """
-    if not fragment_list:
+    if fragment_list is None:
         fragment_list = {}
-        logger.warn("fragment_list should not be None but at least an empty dict {}")
 
     file_path = remove_dbfs_prefix(file_path)
-    ds = dcmread(file_path, stop_before_pixels=True)  # header only: frames are read one at a time
-    num_frames = ds.get("NumberOfFrames", 1)
 
     if (
-        "frameRedactions" in redaction_json
-        and len(redaction_json["frameRedactions"]) != 0
-        and file_path in redaction_json["frameRedactions"]
+        "frameRedactions" not in redaction_json
+        or len(redaction_json["frameRedactions"]) == 0
+        or file_path not in redaction_json["frameRedactions"]
     ):
-        frame_redaction = redaction_json["frameRedactions"][file_path]
-        if num_frames == 1:
-            frame_indexes = {0}
-        else:
-            frame_indexes = set([red["frameIndex"] for red in frame_redaction])
-        results = frame_iterator(file_path, handle_frame_redact, frame_redaction=frame_redaction, dtype=dtype, shape=shape, fragment_list=fragment_list)
-    else:
-        logger.warn(f"No frameRedactions for file_path {file_path}, returning empty list")
-        results = {}
-    fragment_list.update(results)
+        logger.debug(f"No frameRedactions for file_path {file_path}")
+        return fragment_list
+
+    results = frame_iterator(
+        file_path,
+        handle_frame_redact,
+        frame_redaction=redaction_json["frameRedactions"][file_path],
+        dtype=dtype,
+        shape=shape,
+        fragment_list=fragment_list,
+    )
+    # Frames without a frame-specific redaction return None: keep their previous fragment
+    # (e.g. the globally redacted frame) instead of dropping it.
+    for idx, temp_file_path in results.items():
+        if temp_file_path is None:
+            continue
+        previous = fragment_list.get(idx)
+        if previous and previous != temp_file_path:
+            _cleanup_temp_files({idx: previous})
+        fragment_list[idx] = temp_file_path
     return fragment_list
 
 
 def handle_frame_transcode(
-    frame_index, file_path, compressor, encoder_opts, fragment_list: Dict = {}
-):
+    frame_index: int,
+    file_path: str,
+    compressor: UID,
+    encoder_opts: dict,
+    fragment_list: dict | None = None,
+) -> bytes:
+    """Encode one frame (redacted fragment if present, original frame otherwise) with `compressor`."""
     from pydicom.pixels import get_encoder
 
-    if not fragment_list:
+    if fragment_list is None:
         fragment_list = {}
-        logger.warn("fragment_list should not be None but at least an empty dict {}")
 
     file_path = remove_dbfs_prefix(file_path)
     ds = dcmread(file_path, stop_before_pixels=True)  # header only: frames are read one at a time
@@ -214,31 +337,46 @@ def handle_frame_transcode(
     if encoder.UID == pydicom.uid.JPEG2000:
         encoder_opts["j2k_cr"] = [ds.get("LossyImageCompressionRatio", 100)]
 
-    if frame_index in fragment_list:
-        if fragment_list.get(frame_index):
-            arr = open(fragment_list[frame_index], "rb").read()
-        else:
-            arr = get_frame(file_path, frame_index).tobytes()
-            logger.warn(f"{fragment_list[frame_index]} is None and cannot be read as a file.")
+    if fragment_list.get(frame_index):
+        with open(fragment_list[frame_index], "rb") as f:
+            arr = f.read()
     else:
         arr = get_frame(file_path, frame_index).tobytes()
-        logger.warn(f"fragment_list missing frame_index {frame_index} key")
 
     return encoder.encode(src=arr, index=0, **encoder_opts)
 
 
-def handle_frame_transcoding(file_path, compressor, encoder_opts, fragment_list: Dict = {}):
-    if not fragment_list: 
+def handle_frame_transcoding(
+    file_path: str,
+    compressor: UID,
+    encoder_opts: dict,
+    fragment_list: dict | None = None,
+) -> dict:
+    """Encode every frame of the file in parallel; returns a mapping of frame index to bytes."""
+    if fragment_list is None:
         fragment_list = {}
-        logger.warn("fragment_list should not be None but at least an empty dict {}")
 
-    file_path = remove_dbfs_prefix(file_path)
-    ds = dcmread(file_path, stop_before_pixels=True)  # header only: frames are read one at a time
-    num_frames = ds.get("NumberOfFrames", 1)
-    return frame_iterator(file_path, handle_frame_transcode, compressor=compressor, encoder_opts=encoder_opts, fragment_list=fragment_list, executor_type="process")
+    return frame_iterator(
+        file_path,
+        handle_frame_transcode,
+        compressor=compressor,
+        encoder_opts=encoder_opts,
+        fragment_list=fragment_list,
+        executor_type="process",
+    )
 
 
-def handle_metadata_redaction(new_ds, redaction_json):
+def handle_metadata_redaction(new_ds: FileDataset, redaction_json: dict) -> FileDataset:
+    """
+    Apply metadataRedactions (remove, redact, modify, hash) to the dataset.
+
+    Args:
+        new_ds: PyDICOM dataset to update in place
+        redaction_json: Dictionary containing redaction instructions with metadataRedactions
+
+    Returns:
+        FileDataset: The updated dataset
+    """
     if "metadataRedactions" not in redaction_json or len(redaction_json["metadataRedactions"]) == 0:
         return new_ds
 
@@ -256,9 +394,16 @@ def handle_metadata_redaction(new_ds, redaction_json):
             case "redact":
                 new_ds[tag].value = "***"  # Redact somehow
             case "modify":
-                new_ds[tag].value = redaction["newValue"]
+                if tag in new_ds:
+                    new_ds[tag].value = redaction["newValue"]
+                else:
+                    # Tag doesn't exist, add it with VR from redaction or default to LO
+                    vr = redaction.get("vr", "LO")
+                    new_ds.add_new(tag, vr, redaction["newValue"])
             case "hash":
-                new_ds[tag].value = hashlib.sha256(new_ds.get(tag, None).value.encode()).hexdigest()
+                # Convert value to string before encoding to handle non-string values
+                val = str(new_ds[tag].value)
+                new_ds[tag].value = hashlib.sha256(val.encode()).hexdigest()
             case _:
                 raise ValueError(f"Invalid action {redaction['action']}")
 
@@ -272,7 +417,7 @@ def redact_dcm(
     redaction_id: str = None,
     volume: str = None,
     dest_base_path: str = None,
-    header=None,
+    header: Dataset = None,
     dest_path: str = None,
 ) -> str:
     """
@@ -296,55 +441,55 @@ def redact_dcm(
     """
     if file_path is None:
         return None
+
+    start_time = time.time()
+    logger.info(f"Starting redaction of {file_path} at {datetime.datetime.now().isoformat()}")
+    file_path = remove_dbfs_prefix(file_path)
+    # header only: dtype/shape come from get_frame, PixelData is rebuilt from the redacted frames
+    ds = pydicom.dcmread(file_path, stop_before_pixels=True)
+
+    PhotometricInterpretation = "RGB"
+    if "MONOCHROME" in ds.get("PhotometricInterpretation"):
+        PhotometricInterpretation = ds.get("PhotometricInterpretation")
+
+    # get first frame np dtype and shape (native byte order, as returned by get_frame)
+    first = get_frame(file_path, 0)
+    dtype, shape = first.dtype, first.shape
+
+    encoder_opts = as_pixel_options(ds)
+    encoder_opts["number_of_frames"] = 1  # Force to process one frame
+    encoder_opts["photometric_interpretation"] = PhotometricInterpretation
+
+    compressor = pydicom.uid.JPEG2000Lossless
+    if ds.get("LossyImageCompression", "00") == "01":
+        compressor = pydicom.uid.JPEG2000
+
+    if dest_path:
+        dest_path = remove_dbfs_prefix(dest_path)
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    elif redaction_json["enableFileOverwrite"]:
+        dest_path = file_path
     else:
-        start_time = time.time()
-        logger.info(f"Starting redaction of {file_path} at {datetime.datetime.now().isoformat()}")
-        file_path = remove_dbfs_prefix(file_path)
-        # header only: dtype/shape come from get_frame, PixelData is rebuilt from the redacted frames
-        ds = pydicom.dcmread(file_path, stop_before_pixels=True)
+        # TODO: too restrictive. Just let users set dest_path directly
+        vol_base_path = (dest_base_path or "").rstrip("/")
+        if volume and not vol_base_path.startswith("/Volumes/"):
+            catalog_name, schema_name, volume_name = volume.split(".")
+            volume_root = f"/Volumes/{catalog_name}/{schema_name}/{volume_name}"
+            vol_base_path = f"{volume_root}/{vol_base_path.strip('/')}".rstrip("/")
+        if redaction_id:
+            vol_base_path = f"{vol_base_path}/{redaction_id}"
+        # TODO: this assumes file_path must be in vol
+        base_file_path = file_path.split("/")[-1]
+        dest_path = f"{vol_base_path}/{base_file_path}"
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        logger.info(f"Destination path: {dest_path}")
 
-        PhotometricInterpretation = "RGB"
-        if "MONOCHROME" in ds.get("PhotometricInterpretation"):
-            PhotometricInterpretation = ds.get("PhotometricInterpretation")
-
-        # get first frame np dtype and shape (native byte order, as returned by get_frame)
-        first = get_frame(file_path, 0)
-        dtype, shape = first.dtype, first.shape
-
-        encoder_opts = as_pixel_options(ds)
-        encoder_opts["number_of_frames"] = 1  # Force to process one frame
-        encoder_opts["photometric_interpretation"] = PhotometricInterpretation
-
-        compressor = pydicom.uid.JPEG2000Lossless
-        if ds.get("LossyImageCompression", "00") == "01":
-            compressor = pydicom.uid.JPEG2000
-
-        if dest_path:
-            dest_path = remove_dbfs_prefix(dest_path)
-            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-        elif redaction_json["enableFileOverwrite"]:
-            dest_path = file_path
-        else:
-            # TODO: too restrictive. Just let users set dest_path directly
-            #catalog_name, schema_name, volume_name = volume.split(".")
-            # vol_base_path = (
-            #     f"/Volumes/{catalog_name}/{schema_name}/{volume_name}/{dest_base_path}/{redaction_id}/"
-            # )
-            vol_base_path = (dest_base_path or "").rstrip("/")
-            if volume and not vol_base_path.startswith("/Volumes/"):
-                catalog_name, schema_name, volume_name = volume.split(".")
-                vol_base_path = f"/Volumes/{catalog_name}/{schema_name}/{volume_name}/{vol_base_path.strip('/')}".rstrip("/")
-            if redaction_id:
-                vol_base_path = f"{vol_base_path}/{redaction_id}"
-            # TODO: this assumes file_path must be in vol
-            # dest_path = vol_base_path + re.sub(r"^(/Volumes/[^/]+/[^/]+/[^/]+/)", "", file_path)
-            base_file_path = file_path.split("/")[-1]
-            dest_path = f"{vol_base_path}/{base_file_path}"
-            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-            logger.info(f"Destination path: {dest_path}")
-        
+    fragment_list = {}
+    try:
         fragment_list = handle_global_redaction(file_path, redaction_json)
-        fragment_list = handle_frame_redaction(file_path, redaction_json, dtype, shape, fragment_list)
+        fragment_list = handle_frame_redaction(
+            file_path, redaction_json, dtype, shape, fragment_list
+        )
 
         logger.info(
             f"{len(fragment_list)} frames patched and transcoded at {datetime.datetime.now().isoformat()}"
@@ -370,7 +515,9 @@ def redact_dcm(
 
         new_ds.update(handle_metadata_redaction(new_ds, redaction_json))
 
-        logger.debug(f"{len(frame_bytes)} Frames collected at {datetime.datetime.now().isoformat()}")
+        logger.debug(
+            f"{len(frame_bytes)} Frames collected at {datetime.datetime.now().isoformat()}"
+        )
 
         new_ds.file_meta.TransferSyntaxUID = compressor
         new_ds.PhotometricInterpretation = PhotometricInterpretation
@@ -379,9 +526,14 @@ def redact_dcm(
             [frame_bytes[idx] for idx in sorted(frame_bytes.keys())]
         )
 
-        logger.debug(f"Encapsulated {len(frame_bytes)} frames at {datetime.datetime.now().isoformat()}")
+        logger.debug(
+            f"Encapsulated {len(frame_bytes)} frames at {datetime.datetime.now().isoformat()}"
+        )
 
         new_ds.save_as(dest_path)
 
         logger.info(f"Redaction completed in {time.time() - start_time:.2f} seconds")
         return dest_path
+    finally:
+        # Clean up temporary files to prevent resource leak
+        _cleanup_temp_files(fragment_list)
