@@ -28,6 +28,8 @@ resources:
           default: ${var.scale_to_zero_enabled}
         - name: serving_workload_type
           default: ${var.serving_workload_type}
+        - name: express_model_deployment
+          default: ${var.express_model_deployment}
         - name: vlm_image_analysis
           default: ${var.vlm_image_analysis}
         - name: metadata_redaction
@@ -72,14 +74,37 @@ resources:
           environment_key: serverless
 
         # ── Register Vista3D model in UC ───────────────────────────
+        # Express model deployment: register on serverless GPU with the serving
+        # environment packaged (env_pack), so the endpoint skips the container build.
+        - task_key: use_express_model_deployment
+          condition_task:
+            op: EQUAL_TO
+            left: "{{job.parameters.express_model_deployment}}"
+            right: "true"
+          depends_on:
+            - task_key: init_schema
+
         - task_key: register_model
           notebook_task:
             notebook_path: ../install/register-model.py
             source: WORKSPACE
           depends_on:
-            - task_key: init_schema
+            - task_key: use_express_model_deployment
+              outcome: "false"
           max_retries: 0
           environment_key: serverless
+
+        - task_key: register_model_express
+          notebook_task:
+            notebook_path: ../install/register-model.py
+            source: WORKSPACE
+          depends_on:
+            - task_key: use_express_model_deployment
+              outcome: "true"
+          max_retries: 0
+          environment_key: serverless_gpu
+          compute:
+            hardware_accelerator: GPU_1xA10
 
         # ── Deploy serving endpoint ────────────────────────────────
         - task_key: deploy_endpoint
@@ -88,6 +113,9 @@ resources:
             source: WORKSPACE
           depends_on:
             - task_key: register_model
+            - task_key: register_model_express
+          # whichever register task ran (the other one is excluded by the condition)
+          run_if: NONE_FAILED
           max_retries: 0
           environment_key: serverless
 
@@ -207,3 +235,8 @@ resources:
             environment_version: "5"
             dependencies:
               - -r ../requirements.txt
+        # Express model registration: env_pack packages this environment into the model,
+        # so it only gets the model's serving dependencies (installed by the notebook).
+        - environment_key: serverless_gpu
+          spec:
+            environment_version: "6"

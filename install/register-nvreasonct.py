@@ -9,13 +9,14 @@
 # MAGIC model as the `nv_reason_ct` artifact, so they live in Unity Catalog and the
 # MAGIC serving endpoint does not download them at container start.
 # MAGIC
+# MAGIC **Express model deployment:** run this notebook on serverless GPU (1xA10,
+# MAGIC environment version 6) and it installs the serving environment from
+# MAGIC `nvreasonct/conda.yaml` and registers it with `env_pack`, so the endpoint starts
+# MAGIC from that packaged environment instead of building a container image (~8 vs ~30
+# MAGIC min). On serverless CPU it registers for the regular container build, for regions
+# MAGIC without serverless GPU.
+# MAGIC
 # MAGIC Params (widgets): `catalog`, `schema`, `volume`, `model_uc_name`.
-
-# COMMAND ----------
-
-# DBTITLE 1,Match the serving env's MLflow (older MLflow calls load_context at log time)
-# MAGIC %pip install -q mlflow==3.11.1 "huggingface_hub>=0.34"
-# MAGIC dbutils.library.restartPython()
 
 # COMMAND ----------
 
@@ -37,6 +38,13 @@ import os, sys, tarfile, shutil
 _vp = volume.split(".")
 _volume_base = f"/Volumes/{_vp[0]}/{_vp[1]}/{_vp[2]}"
 _tar = os.path.join(_volume_base, "dist", "vista3d.tar.gz")
+if not os.path.exists(_tar):
+    # /Volumes is not always readable right away on serverless GPU; use the Files API
+    from databricks.sdk import WorkspaceClient
+
+    with open("/tmp/vista3d.tar.gz", "wb") as f:
+        shutil.copyfileobj(WorkspaceClient().files.download(_tar).contents, f)
+    _tar = "/tmp/vista3d.tar.gz"
 
 _model_dir = "/tmp/nvct"
 if os.path.isdir(_model_dir):
@@ -53,9 +61,42 @@ with tarfile.open(_tar, "r:gz") as tar:
 _root = os.path.join(_model_dir, "vista3d")
 assert os.path.isdir(os.path.join(_root, "common")), "common/ missing in archive"
 assert os.path.isdir(os.path.join(_root, "nvreasonct")), "nvreasonct/ missing — rebuild vista3d.tar.gz (make build) and re-upload"
+print("extracted ->", _root, "| contents:", os.listdir(_root))
+
+# COMMAND ----------
+
+# DBTITLE 1,Install the serving environment (express) or match the serving env's MLflow
+import subprocess
+
+import yaml
+
+if shutil.which("nvidia-smi"):
+    # Express model deployment: register_model(env_pack=...) packages this notebook's
+    # environment with the model, so install the serving environment itself.
+    with open(os.path.join(_root, "nvreasonct", "conda.yaml")) as f:
+        _pip = next(d["pip"] for d in yaml.safe_load(f)["dependencies"] if isinstance(d, dict))
+    _pip = [os.path.join(_root, p[2:]) if p.startswith("./") else p for p in _pip]
+else:
+    # Container build: match the serving env's MLflow (older MLflow calls load_context at log time)
+    _pip = ["mlflow==3.12.0", "huggingface_hub>=0.34"]
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *_pip])
+dbutils.library.restartPython()
+
+# COMMAND ----------
+
+# DBTITLE 1,Re-initialize after restart
+import os, shutil, sys
+
+catalog = dbutils.widgets.get("catalog")
+schema = dbutils.widgets.get("schema")
+volume = dbutils.widgets.get("volume")
+model_uc_name = dbutils.widgets.get("model_uc_name")
+
+express = shutil.which("nvidia-smi") is not None
+_root = "/tmp/nvct/vista3d"
 os.chdir(_root)
 sys.path.insert(0, _root)
-print("extracted ->", _root, "| contents:", os.listdir(_root))
+print(f"Express model deployment: {express}")
 
 # COMMAND ----------
 
@@ -124,14 +165,26 @@ print(signature)
 
 # DBTITLE 1,Log + register
 import mlflow
+import yaml
 from mlflow import MlflowClient
+from mlflow.utils.env_pack import EnvPackConfig
 from nvreasonct.dbnvreasonct import DBNVReasonCTModel
 
-# NV-Reason-CT ships weights as a single ~10.7 GB model.safetensors file. MLflow's
-# DatabricksSDKModelsArtifactRepository uses Files API upload (5-min timeout on >5 GB
-# files), so disable it here to use direct cloud multipart upload with 100 MB chunks.
-os.environ["MLFLOW_USE_DATABRICKS_SDK_MODEL_ARTIFACTS_REPO_FOR_UC"] = "false"
-os.environ["MLFLOW_MULTIPART_UPLOAD_CHUNK_SIZE"] = str(100 * 1024 * 1024)
+if express:
+    # The endpoint runs this notebook's packaged environment (env_pack); the conda.yaml
+    # pip list is recorded for the container-build fallback. MLflow's default UC upload
+    # (Files API, in parts) handles the weights here; direct S3 upload is denied on GPU.
+    with open("./nvreasonct/conda.yaml") as f:
+        _env = {"pip_requirements": next(d["pip"] for d in yaml.safe_load(f)["dependencies"] if isinstance(d, dict))}
+    _register = {"env_pack": EnvPackConfig(name="databricks_model_serving", install_dependencies=False)}
+else:
+    # NV-Reason-CT ships weights as a single ~10.7 GB model.safetensors file. MLflow's
+    # DatabricksSDKModelsArtifactRepository uses Files API upload (5-min timeout on >5 GB
+    # files with older SDKs), so use direct cloud multipart upload with 100 MB chunks.
+    os.environ["MLFLOW_USE_DATABRICKS_SDK_MODEL_ARTIFACTS_REPO_FOR_UC"] = "false"
+    os.environ["MLFLOW_MULTIPART_UPLOAD_CHUNK_SIZE"] = str(100 * 1024 * 1024)
+    _env = {"conda_env": "./nvreasonct/conda.yaml"}
+    _register = {}
 
 mlflow.set_registry_uri("databricks-uc")
 
@@ -148,9 +201,10 @@ with mlflow.start_run():
     logged = mlflow.pyfunc.log_model(
         artifact_path="DBNVReasonCTModel",
         python_model=DBNVReasonCTModel(),
-        conda_env="./nvreasonct/conda.yaml",
+        **_env,
         signature=signature,
-        input_example=input_examples[1],
+        # on GPU, validating the example would load the 10 GB model into this notebook
+        input_example=None if express else input_examples[1],
         code_paths=["./nvreasonct", "./common"],
         artifacts={
             "monailabel-0.8.6": "./artifacts/monailabel-0.8.6-py3-none-any.whl",
@@ -158,7 +212,7 @@ with mlflow.start_run():
         },
     )
 
-latest = mlflow.register_model(logged.model_uri, model_uc_name)
+latest = mlflow.register_model(logged.model_uri, model_uc_name, **_register)
 
 mc = MlflowClient()
 mc.set_registered_model_tag(model_uc_name, "accelerator", "pixels")
@@ -166,6 +220,7 @@ mc.set_registered_model_alias(model_uc_name, "champion", latest.version)
 mc.set_model_version_tag(
     model_uc_name, latest.version, "nv_reason_ct_revision", NV_REASON_CT_REVISION
 )
+mc.set_model_version_tag(model_uc_name, latest.version, "express_model_deployment", str(express).lower())
 mc.update_model_version(name=model_uc_name, version=latest.version, description=MODEL_DESCRIPTION)
 
 dbutils.notebook.exit(f"SUCCESS: registered {model_uc_name} v{latest.version} (champion)")

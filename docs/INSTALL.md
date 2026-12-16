@@ -127,6 +127,7 @@ All variables have sensible defaults. Override with `--var key=value` on the CLI
 | `serving_endpoint_name` | `pixels-monai-uc` | Model serving endpoint name |
 | `scale_to_zero_enabled` | `true` | Whether the serving endpoint scales to zero when idle |
 | `serving_workload_type` | *(empty = auto)* | GPU type. Auto: `GPU_MEDIUM` on AWS/GCP; Azure tries `GPU_LARGE` then `GPU_SMALL`. `GPU_MEDIUM` is not available on Azure. |
+| `express_model_deployment` | `false` | `true` registers Vista3D on serverless GPU (1xA10) with its serving environment packaged (`env_pack`), so the endpoint skips the container build: ~8 instead of ~30 min. Needs serverless GPU in the workspace region. |
 | `model_uc_name` | `${catalog}.${schema}.monai_pixels_model` | UC model path |
 | `lakebase_instance_name` | `pixels-lakebase` | Lakebase instance name |
 | `sql_warehouse` | Serverless Starter Warehouse | SQL warehouse (lookup by name) |
@@ -162,7 +163,8 @@ Per-task runtimes below are typical wall times on a fresh workspace. Critical-pa
 ### Model serving (parallel branch)
 
 - **`register_model`** (~3–5 min) — wraps Vista3D in an MLflow pyfunc and registers it in UC with a `champion` alias.
-- **`deploy_endpoint`** (~1 min, plus 15–30 min async provisioning) — creates/updates GPU serving endpoint `pixels-monai-uc` (reads `scale_to_zero_enabled` and cloud-specific `serving_workload_type`).
+  With `express_model_deployment=true`, the condition task `use_express_model_deployment` runs **`register_model_express`** instead: the same notebook on serverless GPU (1xA10, environment 6), which installs the serving environment from `vista3d/conda.yaml` and registers it with `env_pack`. The endpoint then starts from that packaged environment (express deployment) instead of building a container image.
+- **`deploy_endpoint`** (~1 min, plus 15–30 min async provisioning, or ~8 min with express model deployment) — creates/updates GPU serving endpoint `pixels-monai-uc` (reads `scale_to_zero_enabled` and cloud-specific `serving_workload_type`).
 - **`validate_model`** (up to 30 min) — polls and inferences against the endpoint; retries up to 10× at 3-min intervals while the GPU endpoint warms.
 
 ### Apps (parallel branch)

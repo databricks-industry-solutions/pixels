@@ -4,35 +4,40 @@ dependencies:
 - python=3.12.13
 - pip<=24.2
 - pip:
-  - --extra-index-url https://download.pytorch.org/whl/cu128
-  - mlflow==3.11.1
-  - torch==2.8.0+cu128
-  - torchvision==0.23.0+cu128
-  - torchaudio==2.8.0+cu128
+  # Exact plain PyPI pins: one list for the container build and for express model
+  # deployment (register-nvreasonct.py installs it on serverless GPU and packs it with
+  # env_pack), which skips CUDA-tagged versions and extra package indexes. torch 2.8.0
+  # on PyPI is the CUDA 12.8 build. Versions are the ones the serving build resolved.
+  - mlflow==3.12.0  # env_pack needs 3.12+; monai 1.6.0 allows up to 3.12
+  - torch==2.8.0
+  - torchvision==0.23.0
+  - torchaudio==2.8.0
   # cap numpy<2 so pip doesn't start from numpy 2 and backtrack into old matplotlib
   # sdists that no longer build
-  - numpy>=1.26,<2
+  - numpy==1.26.4
   # --- NV-Reason-CT model deps (validated via the 1xH100 smoke test) ---
-  - transformers>=4.57
-  - accelerate
-  - einops
-  - dynamic_network_architectures
-  - monai>=1.4.0
-  - huggingface_hub
+  - transformers==5.27.0
+  - accelerate==1.16.0
+  - tokenizers==0.23.3
+  - safetensors==0.8.0
+  - einops==0.8.2
+  - dynamic_network_architectures==0.4.4
+  - monai==1.6.0
+  - huggingface_hub==2.6.0
   # --- Pixels DICOMweb datastore (series_to_nifti) deps ---
   # custom monailabel wheel ships the DatabricksClient; path resolved from the
   # extracted vista3d archive at log time (see register-nvreasonct.py).
   - ./artifacts/monailabel-0.8.6-py3-none-any.whl
   - pydicom==3.0.2
-  - dicomweb-client[gcp]>=0.59.1
-  - simpleitk
+  - dicomweb-client[gcp]==0.61.2
+  - simpleitk==2.5.8
   - itk==5.4.3
-  - pynrrd>=1.0.0
-  - nibabel
-  - pydantic>=2.7.0
-  - pydantic-settings>=2.2.1
-  - python-dotenv>=1.0.1
-  - requests-toolbelt>=1.0.0
-  - databricks-sdk==0.84
+  - pynrrd==1.1.4
+  - nibabel==5.4.2
+  - pydantic==2.14.4
+  - pydantic-settings==2.16.4
+  - python-dotenv==1.2.4
+  - requests-toolbelt==1.0.0
+  - databricks-sdk==0.122.0  # 0.102+ uploads large model files to UC in parts
   - pylibjpeg-openjpeg==2.3.0
 name: mlflow-env

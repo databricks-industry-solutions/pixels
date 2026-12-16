@@ -169,11 +169,12 @@ Defined in `databricks.yml`. Override with `--var key=value`.
 | `serving_endpoint_name` | `pixels-monai-uc` |
 | `scale_to_zero_enabled` | `true` |
 | `serving_workload_type` | `""` (auto: GPU_MEDIUM on AWS/GCP, GPU_LARGE then GPU_SMALL on Azure) |
+| `express_model_deployment` | `"false"` (`true`: register Vista3D on serverless GPU with `env_pack`, endpoint skips the container build) |
 | `model_uc_name` | `${catalog}.${schema}.monai_pixels_model` |
 | `lakebase_instance_name` | `pixels-lakebase` |
 | `nifti_segmentation_table` | `""` (empty disables `/api/dicomweb/nifti/*` routes) |
 
-## Install Job Task DAG (15 tasks)
+## Install Job Task DAG (17 tasks)
 
 ```
 init_schema
@@ -193,6 +194,10 @@ init_schema
 ```
 
 post_install_update depends on: deploy_grants, genie_space, stow_processor.
+
+`register_model` is behind the condition task `use_express_model_deployment`: with
+`express_model_deployment=true` it routes to `register_model_express` (same notebook on
+serverless GPU, registers with `env_pack`); `deploy_endpoint` runs after whichever ran.
 
 ## Key Conventions
 

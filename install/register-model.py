@@ -4,6 +4,12 @@
 # MAGIC
 # MAGIC Idempotent: checks if a model version already exists before installing
 # MAGIC heavy dependencies and logging a new version.
+# MAGIC
+# MAGIC **Express model deployment:** run on serverless GPU (the install job's
+# MAGIC `register_model_express` task, `express_model_deployment=true`) and the notebook
+# MAGIC installs the serving environment from `vista3d/conda.yaml` and registers it with
+# MAGIC `env_pack`, so the serving endpoint starts from that packaged environment instead
+# MAGIC of building a container image (~8 vs ~30 min). On CPU it registers as before.
 
 # COMMAND ----------
 
@@ -14,10 +20,14 @@
 # DBTITLE 1,Check for Existing Model (skip if unchanged)
 model_uc_name, serving_endpoint_name, _ = init_model_serving_widgets()
 
-import subprocess, mlflow
+import shutil, subprocess, mlflow
 from mlflow import MlflowClient
 
 mc = MlflowClient()
+
+# Express model deployment when running on serverless GPU (register_model_express task)
+express = shutil.which("nvidia-smi") is not None
+print(f"Express model deployment: {express}")
 
 # Compute a fingerprint of the vista3d tarball on the UC Volume.
 # If the tarball is missing, fall back to always registering.
@@ -30,7 +40,7 @@ tree_hash = None
 try:
     import hashlib
     _h = hashlib.md5()
-    with open(_vista3d_tar, "rb") as _f:
+    with open(local_volume_file(_vista3d_tar), "rb") as _f:
         for _chunk in iter(lambda: _f.read(1 << 20), b""):
             _h.update(_chunk)
     tree_hash = _h.hexdigest()
@@ -42,7 +52,8 @@ except Exception as e:
 try:
     champion = mc.get_model_version_by_alias(model_uc_name, "champion")
     stored_hash = champion.tags.get("model_tree_hash", "")
-    if tree_hash and stored_hash == tree_hash:
+    stored_express = champion.tags.get("express_model_deployment", "false") == "true"
+    if tree_hash and stored_hash == tree_hash and stored_express == express:
         print(f"Model {model_uc_name} champion v{champion.version} already matches tree hash — skipping registration")
         dbutils.notebook.exit(f"SKIP: model unchanged (champion v{champion.version}, hash={tree_hash[:12]})")
     elif not tree_hash:
@@ -51,7 +62,7 @@ try:
         print(f"Model {model_uc_name} champion v{champion.version} exists (git unavailable, skipping)")
         dbutils.notebook.exit(f"SKIP: champion v{champion.version} exists (no git to compare)")
     else:
-        print(f"Tree hash changed ({stored_hash[:12]}→{tree_hash[:12]}), registering new version")
+        print(f"Tree hash or express mode changed ({stored_hash[:12]}→{tree_hash[:12]}, express {stored_express}→{express}), registering new version")
 except Exception as e:
     print(f"No champion alias found, proceeding with registration: {e}")
 
@@ -70,14 +81,24 @@ _model_dir = "/tmp/vista3d"
 if os.path.isdir(_model_dir):
     subprocess.run(["chmod", "-R", "u+w", _model_dir], check=False)
     shutil.rmtree(_model_dir, ignore_errors=True)
-with tarfile.open(_vista3d_tar, "r:gz") as tar:
+with tarfile.open(local_volume_file(_vista3d_tar), "r:gz") as tar:
     tar.extractall("/tmp")
 print(f"Extracted vista3d model artifacts to {_model_dir}")
 
-subprocess.check_call([sys.executable, "-m", "pip", "install", "-r", f"{_model_dir}/vista3d/requirements.txt"])
-subprocess.check_call([sys.executable, "-m", "pip", "install", f"{_model_dir}/artifacts/monailabel-0.8.6-py3-none-any.whl", "--no-deps"])
-subprocess.check_call([sys.executable, "-m", "pip", "install", "torch==2.10.0", "torchvision==0.25.0", "torchaudio==2.10.0", "--index-url", "https://download.pytorch.org/whl/cpu"])
-subprocess.check_call([sys.executable, "-m", "pip", "install", "monai==1.6.2", "pytorch-ignite", "--no-deps"])
+if express:
+    # Install the serving environment itself (the pip list of vista3d/conda.yaml):
+    # register_model(env_pack=...) packages this notebook's environment with the model.
+    import yaml
+
+    with open(f"{_model_dir}/vista3d/conda.yaml") as f:
+        _pip = next(d["pip"] for d in yaml.safe_load(f)["dependencies"] if isinstance(d, dict))
+    _pip = [os.path.join(_model_dir, p[2:]) if p.startswith("./") else p for p in _pip]
+    subprocess.check_call([sys.executable, "-m", "pip", "install", *_pip])
+else:
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-r", f"{_model_dir}/vista3d/requirements.txt"])
+    subprocess.check_call([sys.executable, "-m", "pip", "install", f"{_model_dir}/artifacts/monailabel-0.8.6-py3-none-any.whl", "--no-deps"])
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "torch==2.10.0", "torchvision==0.25.0", "torchaudio==2.10.0", "--index-url", "https://download.pytorch.org/whl/cpu"])
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "monai==1.6.2", "pytorch-ignite", "--no-deps"])
 
 # COMMAND ----------
 
@@ -96,6 +117,7 @@ init_env()
 
 import os, subprocess, sys, tarfile, shutil
 
+express = shutil.which("nvidia-smi") is not None
 _vol_parts = volume.split(".")
 _volume_base = f"/Volumes/{_vol_parts[0]}/{_vol_parts[1]}/{_vol_parts[2]}"
 os.environ["DEST_DIR"] = f"{_volume_base}/monai_serving/vista3d/"
@@ -104,7 +126,7 @@ os.environ["DEST_DIR"] = f"{_volume_base}/monai_serving/vista3d/"
 _model_dir = "/tmp/vista3d"
 if not os.path.isdir(_model_dir):
     _vista3d_tar = os.path.join(_volume_base, "dist", "vista3d.tar.gz")
-    with tarfile.open(_vista3d_tar, "r:gz") as tar:
+    with tarfile.open(local_volume_file(_vista3d_tar), "r:gz") as tar:
         tar.extractall("/tmp")
 
 os.chdir(_model_dir)
@@ -115,7 +137,7 @@ tree_hash = None
 try:
     import hashlib
     _h = hashlib.md5()
-    with open(os.path.join(_volume_base, "dist", "vista3d.tar.gz"), "rb") as _f:
+    with open(local_volume_file(os.path.join(_volume_base, "dist", "vista3d.tar.gz")), "rb") as _f:
         for _chunk in iter(lambda: _f.read(1 << 20), b""):
             _h.update(_chunk)
     tree_hash = _h.hexdigest()
@@ -305,11 +327,23 @@ import mlflow
 from mlflow import MlflowClient
 from vista3d.code.dbvista3dmodel import DBVISTA3DModel
 
+# Express model deployment: the endpoint runs the packaged environment of this notebook
+# (env_pack). The conda.yaml pip list is still recorded, for the container-build fallback.
+_env = {"conda_env": "./vista3d/conda.yaml"}
+_register = {}
+if express:
+    import yaml
+    from mlflow.utils.env_pack import EnvPackConfig
+
+    with open("./vista3d/conda.yaml") as f:
+        _env = {"pip_requirements": next(d["pip"] for d in yaml.safe_load(f)["dependencies"] if isinstance(d, dict))}
+    _register = {"env_pack": EnvPackConfig(name="databricks_model_serving", install_dependencies=False)}
+
 with mlflow.start_run():
     logged_model_info = mlflow.pyfunc.log_model(
         name="DBVISTA3DModel",
         python_model=DBVISTA3DModel(),
-        conda_env="./vista3d/conda.yaml",
+        **_env,
         signature=signature,
         input_example=input_examples[4],
         code_paths=["./vista3d", "./common", "./lib"],
@@ -320,7 +354,7 @@ with mlflow.start_run():
         },
     )
 
-latest_model = mlflow.register_model(logged_model_info.model_uri, model_uc_name)
+latest_model = mlflow.register_model(logged_model_info.model_uri, model_uc_name, **_register)
 
 mc = MlflowClient()
 mc.set_registered_model_tag(model_uc_name, "accelerator", "pixels")
@@ -335,5 +369,6 @@ mc.update_model_version(
 if tree_hash:
     mc.set_model_version_tag(model_uc_name, latest_model.version, "model_tree_hash", tree_hash)
 mc.set_model_version_tag(model_uc_name, latest_model.version, "vista3d_bundle_version", VISTA3D_BUNDLE_VERSION)
+mc.set_model_version_tag(model_uc_name, latest_model.version, "express_model_deployment", str(express).lower())
 
 dbutils.notebook.exit(f"SUCCESS: registered version {latest_model.version} with champion alias (hash={tree_hash[:12] if tree_hash else 'n/a'})")
