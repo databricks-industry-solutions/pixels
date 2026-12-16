@@ -10,7 +10,7 @@ Uses pydicom's sample DICOM files for realistic testing.
 import copy
 import hashlib
 import tempfile
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pydicom
@@ -273,55 +273,84 @@ class TestRedactFrame:
 
         assert result.shape == frame.shape
 
+    def test_redact_frame_inclusive_corners(self):
+        """Test that the bottom-right corner pixel is included in the redaction."""
+        from dbx.pixels.dicom.redactor.utils import redact_frame
+
+        frame = np.ones((10, 10), dtype=np.uint8)
+        redaction = {"imagePixelCoordinates": {"topLeft": [2, 2], "bottomRight": [4, 4]}}
+
+        result = redact_frame(frame, redaction)
+
+        assert np.all(result[2:5, 2:5] == 0)
+        assert result.sum() == 100 - 9
+
+    def test_redact_frame_negative_box_is_noop(self):
+        """Test that a box fully outside the frame (negative) does not touch any pixel."""
+        from dbx.pixels.dicom.redactor.utils import redact_frame
+
+        frame = np.ones((10, 10), dtype=np.uint8)
+        redaction = {"imagePixelCoordinates": {"topLeft": [-8, -8], "bottomRight": [-3, -3]}}
+
+        result = redact_frame(frame, redaction)
+
+        assert np.all(result == 1)
+
 
 class TestGetFrame:
     """Test frame retrieval functionality."""
 
-    def test_get_frame_with_real_ct_file(self, sample_ct_path, sample_ct_dataset):
+    def test_get_frame_with_real_ct_file(self, sample_ct_path):
         """Test getting frame from real CT DICOM file."""
         from dbx.pixels.dicom.redactor.utils import get_frame
 
-        result = get_frame(sample_ct_path, sample_ct_dataset, 0)
+        result = get_frame(sample_ct_path, 0)
 
         # CT_small.dcm has specific dimensions
         assert result is not None
         assert len(result.shape) >= 2  # At least 2D array
 
-    def test_get_frame_with_real_mr_file(self, sample_mr_path, sample_mr_dataset):
+    def test_get_frame_with_real_mr_file(self, sample_mr_path):
         """Test getting frame from real MR DICOM file."""
         from dbx.pixels.dicom.redactor.utils import get_frame
 
-        result = get_frame(sample_mr_path, sample_mr_dataset, 0)
+        result = get_frame(sample_mr_path, 0)
 
         assert result is not None
         assert len(result.shape) >= 2
 
+    def test_get_frame_returns_native_byte_order(self, sample_ct_path):
+        """Test frames are returned in native byte order so tobytes() round-trips."""
+        from dbx.pixels.dicom.redactor.utils import get_frame
+
+        result = get_frame(sample_ct_path, 0)
+
+        assert result.dtype.isnative
+
+    @patch("dbx.pixels.dicom.redactor.utils.dcmread")
     @patch("dbx.pixels.dicom.redactor.utils.pixel_array")
-    def test_get_frame_single_frame_mock(self, mock_pixel_array):
+    def test_get_frame_single_frame_mock(self, mock_pixel_array, mock_dcmread):
         """Test getting frame from single-frame DICOM (mocked)."""
         from dbx.pixels.dicom.redactor.utils import get_frame
 
         mock_pixel_array.return_value = np.zeros((512, 512))
+        mock_dcmread.return_value.get.return_value = 1  # Single frame
 
-        ds = MagicMock()
-        ds.get.return_value = 1  # Single frame
-
-        result = get_frame("/path/to/file.dcm", ds, 0)
+        result = get_frame("/path/to/file.dcm", 0)
 
         mock_pixel_array.assert_called_once_with("/path/to/file.dcm")
         assert result.shape == (512, 512)
 
+    @patch("dbx.pixels.dicom.redactor.utils.dcmread")
     @patch("dbx.pixels.dicom.redactor.utils.pixel_array")
-    def test_get_frame_multi_frame_mock(self, mock_pixel_array):
+    def test_get_frame_multi_frame_mock(self, mock_pixel_array, mock_dcmread):
         """Test getting frame from multi-frame DICOM (mocked)."""
         from dbx.pixels.dicom.redactor.utils import get_frame
 
         mock_pixel_array.return_value = np.zeros((512, 512))
+        mock_dcmread.return_value.get.return_value = 10  # Multi-frame
 
-        ds = MagicMock()
-        ds.get.return_value = 10  # Multi-frame
-
-        result = get_frame("/path/to/file.dcm", ds, 5)
+        result = get_frame("/path/to/file.dcm", 5)
 
         mock_pixel_array.assert_called_once_with("/path/to/file.dcm", index=5)
         assert result.shape == (512, 512)
@@ -389,12 +418,9 @@ class TestHandleGlobalRedaction:
         """Test global redaction with no redactions returns empty dict."""
         from dbx.pixels.dicom.redactor.utils import handle_global_redaction
 
-        ds = MagicMock()
-        ds.get.return_value = 1
-
         redaction_json = {"globalRedactions": []}
 
-        result = handle_global_redaction("/path/to/file.dcm", ds, redaction_json)
+        result = handle_global_redaction("/path/to/file.dcm", redaction_json)
 
         assert result == {}
         mock_get_frame.assert_not_called()
@@ -405,12 +431,9 @@ class TestHandleGlobalRedaction:
         """Test global redaction with missing key returns empty dict."""
         from dbx.pixels.dicom.redactor.utils import handle_global_redaction
 
-        ds = MagicMock()
-        ds.get.return_value = 1
-
         redaction_json = {}
 
-        result = handle_global_redaction("/path/to/file.dcm", ds, redaction_json)
+        result = handle_global_redaction("/path/to/file.dcm", redaction_json)
 
         assert result == {}
 
@@ -422,14 +445,11 @@ class TestHandleFrameRedaction:
         """Test frame redaction with no redactions returns input dict."""
         from dbx.pixels.dicom.redactor.utils import handle_frame_redaction
 
-        ds = MagicMock()
-        ds.get.return_value = 1
-
         redaction_json = {"frameRedactions": {}}
         fragment_list = {0: "/some/path.bin"}
 
         result = handle_frame_redaction(
-            "/path/to/file.dcm", ds, redaction_json, np.uint8, (512, 512), fragment_list
+            "/path/to/file.dcm", redaction_json, np.uint8, (512, 512), fragment_list
         )
 
         assert result == fragment_list
@@ -438,13 +458,10 @@ class TestHandleFrameRedaction:
         """Test frame redaction initializes empty dict when fragment_list is None."""
         from dbx.pixels.dicom.redactor.utils import handle_frame_redaction
 
-        ds = MagicMock()
-        ds.get.return_value = 1
-
         redaction_json = {"frameRedactions": {}}
 
         result = handle_frame_redaction(
-            "/path/to/file.dcm", ds, redaction_json, np.uint8, (512, 512), None
+            "/path/to/file.dcm", redaction_json, np.uint8, (512, 512), None
         )
 
         assert isinstance(result, dict)
@@ -457,16 +474,10 @@ class TestMutableDefaultArguments:
         """Test that default fragment_list is not shared between calls."""
         from dbx.pixels.dicom.redactor.utils import handle_frame_redaction
 
-        ds = MagicMock()
-        ds.get.return_value = 1
         redaction_json = {"frameRedactions": {}}
 
-        result1 = handle_frame_redaction(
-            "/path/to/file1.dcm", ds, redaction_json, np.uint8, (512, 512)
-        )
-        result2 = handle_frame_redaction(
-            "/path/to/file2.dcm", ds, redaction_json, np.uint8, (512, 512)
-        )
+        result1 = handle_frame_redaction("/path/to/file1.dcm", redaction_json, np.uint8, (512, 512))
+        result2 = handle_frame_redaction("/path/to/file2.dcm", redaction_json, np.uint8, (512, 512))
 
         # Modifying one should not affect the other
         result1[999] = "test"
@@ -612,18 +623,18 @@ class TestEndToEndRedaction:
         assert result.Rows == original_rows
         assert result.Columns == original_cols
 
-    def test_redact_frame_on_real_ct_file_changes_only_box(self, sample_ct_path, sample_ct_dataset):
+    def test_redact_frame_on_real_ct_file_changes_only_box(self, sample_ct_path):
         """Test pixel-level frame redaction on a real CT DICOM file."""
         from dbx.pixels.dicom.redactor.utils import get_frame, redact_frame
 
-        original_frame = get_frame(sample_ct_path, sample_ct_dataset, 0)
+        original_frame = get_frame(sample_ct_path, 0)
         redacted_frame = original_frame.copy()
         rows, cols = redacted_frame.shape[:2]
 
         x_min = max(0, cols // 4)
         y_min = max(0, rows // 4)
-        x_max = min(cols, x_min + max(1, cols // 8))
-        y_max = min(rows, y_min + max(1, rows // 8))
+        x_max = min(cols - 1, x_min + max(1, cols // 8))
+        y_max = min(rows - 1, y_min + max(1, rows // 8))
 
         redaction = {
             "imagePixelCoordinates": {"topLeft": [x_min, y_min], "bottomRight": [x_max, y_max]}
@@ -631,14 +642,75 @@ class TestEndToEndRedaction:
 
         result = redact_frame(redacted_frame, redaction)
 
-        # Region must be blacked out.
-        assert np.all(result[y_min:y_max, x_min:x_max] == 0)
+        # Region must be blacked out (corners are inclusive).
+        assert np.all(result[y_min : y_max + 1, x_min : x_max + 1] == 0)
 
         # Pixels outside the box must remain unchanged.
         outside_mask = np.ones(result.shape[:2], dtype=bool)
-        outside_mask[y_min:y_max, x_min:x_max] = False
+        outside_mask[y_min : y_max + 1, x_min : x_max + 1] = False
         if result.ndim == 2:
             assert np.array_equal(result[outside_mask], original_frame[outside_mask])
         else:
             expanded_mask = np.broadcast_to(outside_mask[..., None], result.shape)
             assert np.array_equal(result[expanded_mask], original_frame[expanded_mask])
+
+    def test_global_and_frame_redaction_on_multiframe_file(self, tmp_path):
+        """Global redactions must survive on frames that also have no frame-specific redaction."""
+        from pydicom.data import get_testdata_file
+
+        from dbx.pixels.dicom.redactor.utils import redact_dcm
+
+        src = get_testdata_file("emri_small.dcm")  # 10-frame MR
+        num_frames = int(pydicom.dcmread(src, stop_before_pixels=True).NumberOfFrames)
+
+        def box(x0, y0, x1, y1):
+            return {"imagePixelCoordinates": {"topLeft": [x0, y0], "bottomRight": [x1, y1]}}
+
+        redaction_json = {
+            "enableFileOverwrite": False,
+            "globalRedactions": [{"annotationUID": "g", **box(0, 0, 9, 9)}],
+            "frameRedactions": {
+                src: [{"annotationUID": "f", "frameIndex": 3, **box(20, 20, 29, 29)}]
+            },
+        }
+
+        dest = redact_dcm(src, redaction_json, dest_base_path=str(tmp_path))
+        pixels = pydicom.dcmread(dest).pixel_array
+
+        for i in range(num_frames):
+            assert np.all(pixels[i, 0:10, 0:10] == pixels[i].min()), f"frame {i} lost global box"
+        assert np.all(pixels[3, 20:30, 20:30] == pixels[3].min())
+
+    def test_redact_dcm_cleans_up_temp_files(self, tmp_path, monkeypatch):
+        """Temporary frame files are removed after redaction."""
+        from pydicom.data import get_testdata_file
+
+        from dbx.pixels.dicom.redactor.utils import redact_dcm
+
+        temp_dir = tmp_path / "tmp"
+        temp_dir.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(temp_dir))
+
+        src = get_testdata_file("emri_small.dcm")
+        redaction_json = {
+            "enableFileOverwrite": False,
+            "globalRedactions": [
+                {
+                    "annotationUID": "g",
+                    "imagePixelCoordinates": {"topLeft": [0, 0], "bottomRight": [9, 9]},
+                }
+            ],
+            "frameRedactions": {
+                src: [
+                    {
+                        "annotationUID": "f",
+                        "frameIndex": 3,
+                        "imagePixelCoordinates": {"topLeft": [20, 20], "bottomRight": [29, 29]},
+                    }
+                ]
+            },
+        }
+
+        redact_dcm(src, redaction_json, dest_base_path=str(tmp_path / "out"))
+
+        assert list(temp_dir.glob("*.bin")) == []
