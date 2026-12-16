@@ -47,13 +47,14 @@ Key properties:
 | Discovery            | `GET /api/dicomweb/nifti/related?study=...&series=...`                     |
 | Retrieval            | `GET /api/dicomweb/nifti/fetch?study=...&series=...&id=...`                |
 | Auth                 | Same OBO chain as QIDO/WADO — UC ACLs apply on both Delta table and Volume |
-| Feature gate         | `NIFTI_SEGMENTATION_TABLE` env var (set by the install widget)             |
+| Feature gate         | `NIFTI_SEGMENTATION_TABLE` env var; empty disables (see §11)               |
 | Append-only contract | New rows for every change; existing rows are never UPDATED or DELETED      |
 | Liquid clustering    | `CLUSTER BY (study_instance_uid, series_instance_uid)`                     |
 
 
-When the feature gate is unset, both routes return HTTP 404 with a clear
-"feature disabled" detail and the rest of the gateway is unaffected.
+When `NIFTI_SEGMENTATION_TABLE` is set to an empty string, both routes return
+HTTP 404 with a clear "feature disabled" detail and the rest of the gateway is
+unaffected.
 
 ---
 
@@ -249,7 +250,7 @@ Both delegate to `utils/handlers/_nifti.py`. The handler module:
 
 | Step | Function                                            | Notes                                                                                                   |
 | ---- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| 1    | `_resolve_table()`                                  | Reads `NIFTI_SEGMENTATION_TABLE`; raises HTTP 404 if unset (feature gate)                               |
+| 1    | `_resolve_table()`                                  | Picks the table (§11, *Table resolution*); raises HTTP 404 when the routes are disabled                 |
 | 2    | `resolve_user_token(request)` (OBO)                 | Same precedence as QIDO: `X-Forwarded-Access-Token` -> `X-Pixels-User-Token` -> `Authorization: Bearer` |
 | 3    | `build_find_for_series` / `build_resolve_for_fetch` | Parameterized SQL via `IDENTIFIER()` clause for the table name                                          |
 | 4    | `DatabricksSQLClient.execute`                       | Same pooled connection class used by every other DICOMweb route                                         |
@@ -342,7 +343,7 @@ Errors:
 | Status | When                                                                                                                                             |
 | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 401    | OBO mode and no usable token in `X-Forwarded-Access-Token`, `X-Pixels-User-Token`, or `Authorization: Bearer`                                    |
-| 404    | Feature disabled (`NIFTI_SEGMENTATION_TABLE` unset), or no row matches `(study, series, id)`, or the UC Volume returns 404 for the resolved path |
+| 404    | Feature disabled (`NIFTI_SEGMENTATION_TABLE` set to empty, or no usable table), or no row matches `(study, series, id)`, or the UC Volume returns 404 for the resolved path |
 | 502    | SQL execution failed, or the Files API returned a non-2xx response                                                                               |
 
 
@@ -504,7 +505,7 @@ succeeded.
 
 | Variable                   | Default | Description                                                                               |
 | -------------------------- | ------- | ----------------------------------------------------------------------------------------- |
-| `nifti_segmentation_table` | `""`    | Optional UC Delta table for NIfTI overlay metadata. Empty disables the `/nifti/*` routes. |
+| `nifti_segmentation_table` | `auto` | UC Delta table for NIfTI overlay metadata. `auto` uses `nifti_segmentations` in the same schema as `table`; set to `""` to disable the `/nifti/*` routes, or to a table name. |
 
 
 Override on the CLI like any other bundle variable:
@@ -531,12 +532,13 @@ parameters:
 The `deploy_gateway` task has a per-run override widget:
 
 ```
-7.0 (optional) UC Delta table for NIfTI segmentation overlays — leave empty to disable /nifti routes
+7.0 (optional) UC Delta table for NIfTI segmentation overlays — auto = nifti_segmentations next to the table; leave empty to disable /nifti routes
 ```
 
-When non-empty the value is substituted into `app.yml` as
-`NIFTI_SEGMENTATION_TABLE`; when empty the placeholder is left in
-`app.yml` and `_resolve_table()` returns 404 on every request.
+The widget defaults to `auto`, like the bundle variable. The value is
+substituted into `app.yml` as `NIFTI_SEGMENTATION_TABLE`. When it's empty, the
+gateway gets an empty `NIFTI_SEGMENTATION_TABLE` and `_resolve_table()` returns
+404 on every request.
 
 ### Gateway env vars (`apps/dicom-web-gateway/app-config.yml`)
 
@@ -549,10 +551,56 @@ env:
 
 | Variable                   | Required by NIfTI feature | Notes                                                     |
 | -------------------------- | ------------------------- | --------------------------------------------------------- |
-| `NIFTI_SEGMENTATION_TABLE` | yes                       | Empty / unset disables the routes                         |
+| `NIFTI_SEGMENTATION_TABLE` | no                        | Empty disables the routes; `auto` or unset uses the name derived from `DATABRICKS_PIXELS_TABLE` |
 | `DATABRICKS_WAREHOUSE_ID`  | yes                       | Same warehouse used by the rest of the gateway            |
 | `DICOMWEB_USE_USER_AUTH`   | optional                  | `true` (default) for OBO; `false` for SP                  |
 | `DATABRICKS_HOST`          | derived                   | Resolved from the SDK `Config`; explicit override allowed |
+
+
+### Table resolution
+
+`utils/nifti_config.py` picks the table for each request. Highest precedence first:
+
+1. `NIFTI_SEGMENTATION_TABLE` set to an empty string: the routes are disabled,
+   whatever else is set.
+2. A `pixels_table` cookie naming a table *other than* `DATABRICKS_PIXELS_TABLE`
+   (multi-table mode, set from the viewer's home page; names are compared
+   ignoring case and backticks): the
+   `{catalog}.{schema}.nifti_segmentations` table next to the cookie's table.
+3. `NIFTI_SEGMENTATION_TABLE` naming a table: that table.
+4. `DATABRICKS_PIXELS_TABLE`: the `{catalog}.{schema}.nifti_segmentations`
+   table next to it. This covers `NIFTI_SEGMENTATION_TABLE` set to `auto` (the
+   bundle default) or not set at all.
+
+Invalid table names are skipped and the next rule applies. With nothing usable,
+the routes are disabled. The bundle default for `nifti_segmentation_table` is
+`auto`, so installs that don't set it resolve the same table as before,
+including installs that override `table` (whose `nifti_segmentations` table
+`init_schema` creates in the same schema).
+
+Notes:
+
+- A `NIFTI_SEGMENTATION_TABLE` that is `auto` or isn't set at all is not the
+  off switch: the table is derived as in rule 4. Only an empty value disables
+  the routes.
+- When `DATABRICKS_PIXELS_TABLE` is unset or invalid (for example the unreplaced
+  `{PIXELS_TABLE}` placeholder when the app is deployed without the installer),
+  no cookie can be recognized as the default table, so any valid cookie wins over
+  a custom `NIFTI_SEGMENTATION_TABLE`. The installer always sets it.
+- An invalid `NIFTI_SEGMENTATION_TABLE` or `DATABRICKS_PIXELS_TABLE` is logged as
+  a warning once per value; an invalid cookie is logged at debug level. Nothing
+  is validated or logged when the routes are off.
+- The cookie is chosen by the user. When the gateway runs as its own service
+  principal (`DICOMWEB_USE_USER_AUTH=false`), a user can therefore point it at
+  any `{catalog}.{schema}.nifti_segmentations` table that principal can read.
+  QIDO-RS and WADO-RS take their table from the same cookie, so this applies to
+  the whole gateway, not just these routes. With user authorization (the
+  installer's default), the user's own Unity Catalog permissions apply.
+- Table names are validated by `utils/identifiers.py`, shared with
+  `utils/sql_client.py`.
+
+The decision, including how the environment is read, is unit-tested in
+`tests/apps/test_nifti_gate.py`.
 
 
 ### OHIF viewer (`apps/dicom-web/ohif/app-config.js`)
@@ -587,17 +635,17 @@ the backend routes.
 
 ## 12. Deployment
 
-The feature is **opt-in**: a fresh install with no extra flags deploys
-the table DDL alongside the rest of the schema but leaves the gateway
-routes disabled.
+The routes are **on by default**: `init_schema` creates
+`nifti_segmentations` in the same schema as `table`, and
+`nifti_segmentation_table` defaults to `auto`, which uses that table. The routes return empty results until an ingest
+pipeline writes rows. The OHIF panel is controlled separately (step 5).
 
 ### Step-by-step
 
-1. **Create the table.** Apply
-  `src/dbx/pixels/resources/sql/CREATE_NIFTI_SEGMENTATIONS.sql` against
-   your `{catalog}.{schema}` (a future `init-schema.ipynb` revision will
-   automate this; today it is a one-off).
-2. **Set the bundle variable.** Either pass on the CLI or override in
+1. **Create the table** (custom table names only). `init_schema` already
+   creates the default table. For another name, apply
+   `src/dbx/pixels/resources/sql/CREATE_NIFTI_SEGMENTATIONS.sql` yourself.
+2. **Set the bundle variable** (custom table names only). Either pass on the CLI or override in
   `targets.yml`:
 3. **Run the install job.** `deploy_gateway` picks up the parameter,
   substitutes it into `app.yml`, and prints either:
@@ -670,7 +718,7 @@ bind parameters; the table identifier flows through the
 
 | Symptom                                                                                  | Likely cause                                                                                                 | Fix                                                                                                                         |
 | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
-| `404 NIfTI overlay routes are disabled (NIFTI_SEGMENTATION_TABLE is not configured ...)` | Bundle variable empty or widget left blank                                                                   | Re-run `deploy_gateway` with `nifti_segmentation_table` set                                                                 |
+| `404 NIfTI overlay routes are disabled (NIFTI_SEGMENTATION_TABLE is set to empty)`        | Bundle variable set to `""` or widget left blank                                                             | Re-run `deploy_gateway` with `nifti_segmentation_table` set                                                                 |
 | `404 No overlay with id=... under study=... series=...`                                  | Row missing or `(study, series, id)` mismatch                                                                | Confirm the row exists in the Delta table; remember `id` alone is unique but the query requires the cluster keys            |
 | `404` from `/nifti/fetch` even though `/nifti/related` returns rows                      | UC Volume ACL denies the calling identity, or the row's `path` is stale                                      | Grant `READ VOLUME` on the relevant Volume; verify the file exists                                                          |
 | `502 Upstream Files API error`                                                           | Files API returned a non-2xx (e.g. transient 5xx, missing scope)                                             | Confirm `user_api_scopes` includes `files.files`; check workspace status                                                    |
@@ -690,6 +738,8 @@ src/dbx/pixels/resources/sql/
 apps/dicom-web-gateway/
   app.py                                  # Two FastAPI routes (NIfTI Overlay tag)
   app-config.yml                          # NIFTI_SEGMENTATION_TABLE env var template
+  utils/nifti_config.py                   # Table choice + off switch (reads the env)
+  utils/identifiers.py                    # Table-name validation (shared with sql_client)
   utils/queries_nifti.py                  # Parameterized SQL builders
   utils/handlers/__init__.py              # Re-exports nifti_related, nifti_fetch
   utils/handlers/_nifti.py                # Handler implementation
@@ -702,6 +752,8 @@ apps/dicom-web/
 databricks.yml                            # nifti_segmentation_table bundle variable
 resources/install-job.yml                 # nifti_segmentation_table job parameter
 install/deploy-gateway.ipynb              # Widget + app.yml substitution
+
+tests/apps/test_nifti_gate.py             # Unit tests for nifti_config + identifiers
 ```
 
 For the broader DICOMweb architecture (QIDO/WADO/STOW, caching tiers,

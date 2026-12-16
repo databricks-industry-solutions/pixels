@@ -37,8 +37,8 @@ variables:
   lakebase_instance_name:
     default: "pixels-lakebase"
   nifti_segmentation_table:
-    description: "UC Delta table for NIfTI segmentation overlay metadata. Leave empty to disable the /nifti/related and /nifti/fetch gateway routes."
-    default: "${var.catalog}.${var.schema}.nifti_segmentations"
+    description: "UC Delta table for NIfTI segmentation overlay metadata. \"auto\" (default) uses nifti_segmentations in the same schema as `table`; set to \"\" to disable the /nifti/related and /nifti/fetch gateway routes."
+    default: "auto"
   vlm_image_analysis:
     description: "Foundation model for VLM image analysis"
     default: "databricks-claude-sonnet-4-6"

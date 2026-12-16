@@ -24,7 +24,7 @@ pixels/
 ├── requirements-ai.txt             # AI/ML deps (VLM, redaction)
 │
 ├── resources/                      # DAB resource definitions
-│   ├── install-job.yml             # Install job: 10-task DAG
+│   ├── install-job.yml             # Install job: 15-task DAG
 │   ├── dashboard.yml               # Lakeview dashboard resource
 │   └── unity-catalog.yml           # UC schema, volume, table, UDFs, views
 │
@@ -123,6 +123,7 @@ make build             # Build wheel (dist/*.whl) + OHIF tarball (dist/ohif.tar.
 make render-dashboard  # Render dist/Pixels…lvdash.json from the .tmpl source
 make deploy            # build + render-dashboard + databricks bundle deploy
 make test              # Build wheel, run pytest
+make unit              # Tests that need no Databricks workspace (pytest -m "not spark")
 make style             # Run pre-commit (autoflake, isort, black)
 make check             # style + test
 make clean             # Remove build artifacts and caches
@@ -171,7 +172,7 @@ Defined in `databricks.yml`. Override with `--var key=value`.
 | `serving_workload_type` | `""` (auto: GPU_MEDIUM on AWS/GCP, GPU_LARGE then GPU_SMALL on Azure) |
 | `model_uc_name` | `${catalog}.${schema}.monai_pixels_model` |
 | `lakebase_instance_name` | `pixels-lakebase` |
-| `nifti_segmentation_table` | `""` (empty disables `/api/dicomweb/nifti/*` routes) |
+| `nifti_segmentation_table` | `auto` (routes on, using `nifti_segmentations` in the same schema as `table`). Set to `""` to disable `/api/dicomweb/nifti/*`, or to a table name. |
 
 ## Install Job Task DAG (15 tasks)
 
@@ -213,6 +214,21 @@ make test
 ```
 
 Tests live in `tests/` and run with `pytest -s --import-mode=importlib`.
+
+Tests that use the `spark` fixture connect to a Databricks workspace through
+Databricks Connect, and are marked `spark` automatically. Everything else runs
+locally with no workspace:
+
+```bash
+.venv/bin/pip install -e '.[dev,wsi]'     # once; wsi: OpenSlide + tifffile for tests/dbx/test_wsi.py
+make unit                                 # = .venv/bin/pytest -m "not spark" --import-mode=importlib tests
+```
+
+`tests/apps/` holds gateway tests. They put `apps/dicom-web-gateway` on
+`sys.path` and import single `utils` modules (which also runs `utils/__init__.py`
+and its `dbx.pixels.logging` import), but not the handlers package, which needs
+the gateway's SQL and web dependencies and connects to Lakebase at import time
+when Lakebase settings are present.
 
 ### Post-Install Integration Tests
 
@@ -295,8 +311,10 @@ Expected: `/health` returns OK, `/api/dicomweb/studies` returns study JSON with 
 
 #### 4b. Gateway App — NIfTI Overlay routes (optional)
 
-Only relevant when `nifti_segmentation_table` was set at deploy time. Skip this
-test when the bundle variable is empty (the routes will return 404 by design).
+The routes are on by default: `nifti_segmentation_table` defaults to `auto`,
+which uses `nifti_segmentations` in the same schema as `table`. Skip this test
+only when the bundle variable was set to `""` (the routes then return 404 by
+design).
 
 ```bash
 # Both routes require auth even in app-auth mode; supply a Bearer token.
@@ -314,7 +332,7 @@ curl -s -o /tmp/overlay.nii.gz -D - -H "Authorization: Bearer $TOKEN" \
 
 Expected when the feature is enabled and the table has rows for the series: `/related` returns a JSON array (no `path` column), `/fetch` returns `Content-Type: application/octet-stream`, an `ETag: "<sha256>"`, and a valid gzipped NIfTI file.
 
-When the feature is disabled (table not configured) both routes return `404 NIfTI overlay routes are disabled (NIFTI_SEGMENTATION_TABLE is not configured on this gateway)` — this is the correct behaviour, **not** a regression.
+When the feature is disabled (`nifti_segmentation_table=""`) both routes return `404 NIfTI overlay routes are disabled (NIFTI_SEGMENTATION_TABLE is set to empty)` — this is the correct behaviour, **not** a regression. See [`docs/NIFTI_OVERLAY.md`](docs/NIFTI_OVERLAY.md) for how the table is chosen when a `pixels_table` cookie is present.
 
 #### 5. Model Serving — Info
 

@@ -41,6 +41,11 @@ test:
 	mv ./wheels/databricks_pixels*.whl ./wheels/databricks_pixels.zip
 	pytest -s tests  --import-mode=importlib -W ignore::DeprecationWarning
 
+# Tests that need no Databricks workspace (everything not marked `spark`).
+# The WSI tests also need the wsi extra: .venv/bin/pip install -e '.[dev,wsi]'
+unit:
+	.venv/bin/pytest -m "not spark" tests --import-mode=importlib -W ignore::DeprecationWarning
+
 style:
 	PATH="$(CURDIR)/.venv/bin:$$PATH" .venv/bin/pre-commit run --all-files
 

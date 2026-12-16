@@ -29,12 +29,15 @@ Environment variables (set in ``app.yml``)::
     # ── NIfTI segmentation overlay (optional) ───────────────────────────────
     NIFTI_SEGMENTATION_TABLE        Fully-qualified UC Delta table holding
                                     NIfTI overlay metadata
-                                    (catalog.schema.table). When set, the
-                                    gateway exposes the read-only routes
-                                    GET /api/dicomweb/nifti/related and
-                                    GET /api/dicomweb/nifti/fetch. When
-                                    unset, those routes are not registered
-                                    and the gateway behaves as before.
+                                    (catalog.schema.table) for the read-only
+                                    routes GET /api/dicomweb/nifti/related
+                                    and GET /api/dicomweb/nifti/fetch. The
+                                    routes are always registered. Set to ""
+                                    to disable them (they return 404); when
+                                    "auto" (the bundle default) or unset, the
+                                    table is derived from
+                                    DATABRICKS_PIXELS_TABLE. Full precedence:
+                                    utils/nifti_config.py.
 
     # ── In-memory caches ────────────────────────────────────────────────────
     PIXELS_BOT_CACHE_MAX_ENTRIES    Max BOT (frame-offset) cache entries
@@ -601,9 +604,10 @@ async def store_instances(request: Request):
 
 # ── NIfTI Overlay ────────────────────────────────────────────────────────
 #
-# Optional: gated by a derived table from pixels_table/DATABRICKS_PIXELS_TABLE,
-# or by NIFTI_SEGMENTATION_TABLE. When none are available both routes return
-# 404 with a "feature disabled" detail (see handlers in utils/handlers/_nifti.py).
+# Table choice and the off switch live in utils/nifti_config.py: an empty
+# NIFTI_SEGMENTATION_TABLE disables both routes (404 "disabled"); otherwise a
+# pixels_table cookie for a non-default table, then NIFTI_SEGMENTATION_TABLE, then
+# the name derived from DATABRICKS_PIXELS_TABLE.
 
 
 @app.get("/api/dicomweb/nifti/related", tags=["NIfTI Overlay"])
