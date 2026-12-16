@@ -251,6 +251,8 @@ DICOM file Ingestion works with Shared, Dedicated and Serverless Compute types.
 - Guanyu Chen @ Databricks
 - Yen Low @ Databricks
 - Ben Russoniello @ Prominence Advisors
+- Megan Feichtel @ Databricks
+- Austin Zebrowski @ Databricks
 
 
 ## About `dbx.pixels`
