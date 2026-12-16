@@ -123,6 +123,7 @@ make build             # Build wheel (dist/*.whl) + OHIF tarball (dist/ohif.tar.
 make render-dashboard  # Render dist/Pixels…lvdash.json from the .tmpl source
 make deploy            # build + render-dashboard + databricks bundle deploy
 make test              # Build wheel, run pytest
+make unit              # Tests that need no Databricks workspace (pytest -m "not spark")
 make style             # Run pre-commit (autoflake, isort, black)
 make check             # style + test
 make clean             # Remove build artifacts and caches
@@ -219,8 +220,8 @@ Databricks Connect, and are marked `spark` automatically. Everything else runs
 locally with no workspace:
 
 ```bash
-.venv/bin/pip install -e '.[dev,wsi]'     # wsi: OpenSlide + tifffile for tests/dbx/test_wsi.py
-.venv/bin/pytest -m "not spark" --import-mode=importlib tests
+.venv/bin/pip install -e '.[dev,wsi]'     # once; wsi: OpenSlide + tifffile for tests/dbx/test_wsi.py
+make unit                                 # = .venv/bin/pytest -m "not spark" --import-mode=importlib tests
 ```
 
 `tests/apps/` holds gateway tests that load app modules by file path, so they

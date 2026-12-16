@@ -38,14 +38,14 @@ from databricks.sdk.core import Config as _DBXConfig
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from ..nifti_config import resolve_nifti_table
+from ..nifti_config import log_skipped, resolve_from_env
 from ..queries_nifti import (
     FIND_FOR_SERIES_COLUMNS,
     RESOLVE_FOR_FETCH_COLUMNS,
     build_find_for_series,
     build_resolve_for_fetch,
 )
-from ..sql_client import USE_USER_AUTH, validate_table_name
+from ..sql_client import USE_USER_AUTH
 from ._common import app_token_provider, get_sql_client, resolve_user_token
 
 logger = logging.getLogger("DICOMweb.Gateway")
@@ -64,37 +64,18 @@ _FILES_API_CHUNK_BYTES = 65_536
 # ---------------------------------------------------------------------------
 
 
-def _is_valid_table(name: str) -> bool:
-    """``True`` when *name* is a well-formed ``catalog.schema.table``."""
-    try:
-        validate_table_name(name)
-    except ValueError:
-        return False
-    return True
+# Invalid settings already logged, so each is reported once rather than per request.
+_warned_settings: set = set()
 
 
 def _resolve_table(request: Request) -> str:
     """Return the effective Delta table; HTTP 404 when the routes are disabled.
 
-    See :mod:`utils.nifti_config` for the precedence between the
-    ``NIFTI_SEGMENTATION_TABLE`` setting, the ``pixels_table`` cookie, and
-    ``DATABRICKS_PIXELS_TABLE``.
+    The decision, including how the environment is read, lives in
+    :mod:`utils.nifti_config` (unit-tested in ``tests/apps/test_nifti_gate.py``).
     """
-    cookie_table = request.cookies.get("pixels_table", "")
-    nifti_setting = os.environ.get("NIFTI_SEGMENTATION_TABLE")  # None when unset
-    if cookie_table.strip() and not _is_valid_table(cookie_table.strip()):
-        logger.warning("NIfTI overlay: ignoring invalid pixels_table cookie '%s'", cookie_table)
-    if nifti_setting and nifti_setting.strip() and not _is_valid_table(nifti_setting.strip()):
-        logger.warning(
-            "NIfTI overlay: ignoring invalid NIFTI_SEGMENTATION_TABLE '%s'", nifti_setting
-        )
-
-    resolution = resolve_nifti_table(
-        cookie_table=cookie_table,
-        pixels_table=os.getenv("DATABRICKS_PIXELS_TABLE", ""),
-        nifti_setting=nifti_setting,
-        is_valid=_is_valid_table,
-    )
+    resolution = resolve_from_env(os.environ, request.cookies.get("pixels_table", ""))
+    log_skipped(resolution, logger, _warned_settings)
     if resolution.table is None:
         raise HTTPException(
             status_code=404,

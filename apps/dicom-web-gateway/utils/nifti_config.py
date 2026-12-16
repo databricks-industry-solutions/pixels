@@ -1,42 +1,52 @@
 """
 Decide which Delta table backs the NIfTI overlay routes.
 
-Kept free of gateway dependencies (standard library only) so the decision can be
-unit-tested without importing the handlers package. That package pulls in the
-gateway's full dependency set, and connects to Lakebase at import time when
-Lakebase settings are present.
+Imports only the standard library and :mod:`utils.identifiers`, so the decision,
+including how the environment is read, can be unit-tested without importing the
+handlers package. That package pulls in the gateway's full dependency set, and
+connects to Lakebase at import time when Lakebase settings are present.
 
 Precedence, highest first:
 
 1. ``NIFTI_SEGMENTATION_TABLE`` set to an empty string → routes disabled. This is
    the documented off switch (``nifti_segmentation_table=""``) and wins over
-   everything else.
+   everything else. A variable that isn't set at all is *not* the off switch.
 2. A ``pixels_table`` cookie naming a table *other than* ``DATABRICKS_PIXELS_TABLE``
    (compared ignoring case and backticks, as Unity Catalog does)
    → ``<catalog>.<schema>.nifti_segmentations`` derived from the cookie. This keeps
    multi-table mode working: users who pick another table in the viewer get that
-   table's overlays.
+   table's overlays. When ``DATABRICKS_PIXELS_TABLE`` is unset or invalid, every
+   valid cookie counts as "another table" and wins over rule 3.
 3. ``NIFTI_SEGMENTATION_TABLE`` naming a table → that table.
 4. ``DATABRICKS_PIXELS_TABLE`` → the derived name, as before this change. This also
    covers gateways where ``NIFTI_SEGMENTATION_TABLE`` isn't set at all.
 
-Invalid table names are skipped, and the next rule applies. With nothing usable,
-the routes are disabled.
+Invalid table names are skipped, the next rule applies, and the skipped inputs are
+returned so the caller can log them. With nothing usable, the routes are disabled.
 
 The bundle default for ``nifti_segmentation_table`` equals the derived name, so
 default installs resolve to the same table as before.
 """
 
-from typing import Callable, NamedTuple, Optional
+import logging
+from typing import Mapping, MutableSet, NamedTuple, Optional, Tuple
+
+from .identifiers import is_valid_table_name
 
 DEFAULT_NIFTI_TABLE_NAME = "nifti_segmentations"
 
+COOKIE = "pixels_table cookie"
+NIFTI_SETTING = "NIFTI_SEGMENTATION_TABLE"
+PIXELS_TABLE_SETTING = "DATABRICKS_PIXELS_TABLE"
+
 
 class NiftiTableResolution(NamedTuple):
-    """The resolved table (``None`` when the routes are disabled) and why."""
+    """The resolved table (``None`` when the routes are disabled), why, and any
+    ``(source, value)`` inputs that were skipped because they aren't valid names."""
 
     table: Optional[str]
     reason: str
+    skipped: Tuple[Tuple[str, str], ...] = ()
 
 
 def same_table(a: str, b: str) -> bool:
@@ -54,7 +64,6 @@ def resolve_nifti_table(
     cookie_table: Optional[str],
     pixels_table: Optional[str],
     nifti_setting: Optional[str],
-    is_valid: Callable[[str], bool],
 ) -> NiftiTableResolution:
     """Apply the precedence in the module docstring.
 
@@ -63,22 +72,68 @@ def resolve_nifti_table(
         pixels_table: ``DATABRICKS_PIXELS_TABLE``, or ``""``/``None``.
         nifti_setting: ``NIFTI_SEGMENTATION_TABLE``. ``None`` means the variable
             isn't set; ``""`` means it's set to empty (the off switch).
-        is_valid: Returns ``True`` for a well-formed ``catalog.schema.table``.
     """
     if nifti_setting is not None and nifti_setting.strip() == "":
-        return NiftiTableResolution(None, "NIFTI_SEGMENTATION_TABLE is set to empty")
+        # Off: nothing else is consulted (or validated, or logged).
+        return NiftiTableResolution(None, f"{NIFTI_SETTING} is set to empty")
 
     cookie_table = (cookie_table or "").strip()
     pixels_table = (pixels_table or "").strip()
     explicit = (nifti_setting or "").strip()
+    skipped = []
 
-    if cookie_table and not same_table(cookie_table, pixels_table) and is_valid(cookie_table):
-        return NiftiTableResolution(derive_nifti_table(cookie_table), "pixels_table cookie")
-    if explicit and is_valid(explicit):
-        return NiftiTableResolution(explicit, "NIFTI_SEGMENTATION_TABLE")
-    if pixels_table and is_valid(pixels_table):
-        return NiftiTableResolution(derive_nifti_table(pixels_table), "DATABRICKS_PIXELS_TABLE")
+    if cookie_table and not same_table(cookie_table, pixels_table):
+        if is_valid_table_name(cookie_table):
+            return NiftiTableResolution(derive_nifti_table(cookie_table), COOKIE, tuple(skipped))
+        skipped.append((COOKIE, cookie_table))
+    if explicit:
+        if is_valid_table_name(explicit):
+            return NiftiTableResolution(explicit, NIFTI_SETTING, tuple(skipped))
+        skipped.append((NIFTI_SETTING, explicit))
+    if pixels_table:
+        if is_valid_table_name(pixels_table):
+            return NiftiTableResolution(
+                derive_nifti_table(pixels_table), PIXELS_TABLE_SETTING, tuple(skipped)
+            )
+        skipped.append((PIXELS_TABLE_SETTING, pixels_table))
     return NiftiTableResolution(
         None,
-        "no valid NIFTI_SEGMENTATION_TABLE, DATABRICKS_PIXELS_TABLE, or pixels_table cookie",
+        f"no valid {NIFTI_SETTING}, {PIXELS_TABLE_SETTING}, or {COOKIE}",
+        tuple(skipped),
     )
+
+
+def resolve_from_env(
+    environ: Mapping[str, str], cookie_table: Optional[str]
+) -> NiftiTableResolution:
+    """Read the settings from *environ* (normally ``os.environ``) and resolve the table.
+
+    ``NIFTI_SEGMENTATION_TABLE`` is read with ``.get()`` so that "not set" (``None``,
+    fall back to the derived name) stays distinct from "set to empty" (the off switch).
+    """
+    return resolve_nifti_table(
+        cookie_table=cookie_table,
+        pixels_table=environ.get(PIXELS_TABLE_SETTING, ""),
+        nifti_setting=environ.get(NIFTI_SETTING),
+    )
+
+
+def log_skipped(
+    resolution: NiftiTableResolution,
+    logger: logging.Logger,
+    already_warned: MutableSet[Tuple[str, str]],
+) -> None:
+    """Log the inputs *resolution* skipped.
+
+    An invalid setting is a deployment problem: it's logged as a warning once per
+    distinct value (tracked in *already_warned*), not on every request. An invalid
+    cookie is a per-user problem: it's logged at debug level.
+    """
+    for source, value in resolution.skipped:
+        if source == COOKIE:
+            logger.debug("NIfTI overlay: ignoring invalid %s '%s'", source, value)
+        elif (source, value) not in already_warned:
+            already_warned.add((source, value))
+            logger.warning(
+                "NIfTI overlay: ignoring invalid %s '%s' (logged once per value)", source, value
+            )

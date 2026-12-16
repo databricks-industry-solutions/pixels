@@ -1,57 +1,42 @@
 """
 Unit tests for the NIfTI overlay table resolution (``utils/nifti_config.py``).
 
-These tests need no Databricks workspace. ``nifti_config.py`` is loaded by file
-path so the gateway's handlers package (which pulls in the gateway's full
-dependency set, and connects to Lakebase at import time when Lakebase settings
-are present) is never imported. The table-name rule is read from
-``utils/sql_client.py`` without importing it, so the tests follow the gateway's
-real validation.
+These tests need no Databricks workspace. They import ``utils.nifti_config`` and
+``utils.identifiers`` directly (the same way the gateway's other tests import
+``utils.dicom_io``), never the handlers package, which pulls in the gateway's full
+dependency set and connects to Lakebase at import time when Lakebase settings are
+present.
 """
 
-import ast
-import importlib.util
+import logging
 import pathlib
-import re
+import sys
 
 import pytest
 
-_GATEWAY_UTILS = pathlib.Path(__file__).parents[2] / "apps" / "dicom-web-gateway" / "utils"
+_GATEWAY_APP = str(pathlib.Path(__file__).parents[2] / "apps" / "dicom-web-gateway")
+if _GATEWAY_APP not in sys.path:
+    sys.path.insert(0, _GATEWAY_APP)
 
-_spec = importlib.util.spec_from_file_location("nifti_config", _GATEWAY_UTILS / "nifti_config.py")
-nifti_config = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(nifti_config)
-
-
-def _gateway_table_name_pattern() -> "re.Pattern[str]":
-    """Return ``_TABLE_NAME_RE`` from ``sql_client.py`` without importing the module."""
-    tree = ast.parse((_GATEWAY_UTILS / "sql_client.py").read_text())
-    for node in tree.body:
-        if (
-            isinstance(node, ast.Assign)
-            and any(getattr(t, "id", None) == "_TABLE_NAME_RE" for t in node.targets)
-            and isinstance(node.value, ast.Call)
-        ):
-            return re.compile(ast.literal_eval(node.value.args[0]))
-    raise AssertionError("_TABLE_NAME_RE not found in sql_client.py")
-
-
-_TABLE_NAME_RE = _gateway_table_name_pattern()
-
-
-def is_valid(name: str) -> bool:
-    return bool(_TABLE_NAME_RE.match(name))
-
+from utils import identifiers, nifti_config  # noqa: E402
 
 DEFAULT_TABLE = "main.pixels.object_catalog"
 DERIVED = "main.pixels.nifti_segmentations"
 OTHER_TABLE = "other.imaging.object_catalog"
 OTHER_DERIVED = "other.imaging.nifti_segmentations"
 CUSTOM = "main.pixels.my_masks"
+NIFTI = nifti_config.NIFTI_SETTING
+PIXELS = nifti_config.PIXELS_TABLE_SETTING
+COOKIE = nifti_config.COOKIE
 
 
 def resolve(cookie, pixels, setting):
-    return nifti_config.resolve_nifti_table(cookie, pixels, setting, is_valid).table
+    return nifti_config.resolve_nifti_table(cookie, pixels, setting).table
+
+
+# ---------------------------------------------------------------------------
+# Precedence
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -88,16 +73,105 @@ def test_resolve_nifti_table(cookie, pixels, setting, expected):
     assert resolve(cookie, pixels, setting) == expected
 
 
+@pytest.mark.parametrize("pixels", ["", "{PIXELS_TABLE}"])
+def test_without_a_default_table_any_valid_cookie_wins(pixels):
+    # Edge case, by design: with DATABRICKS_PIXELS_TABLE unset or invalid (for example
+    # the unreplaced placeholder when the app is deployed without the installer), no
+    # cookie can be recognized as "the default table", so a valid cookie wins over a
+    # custom NIFTI_SEGMENTATION_TABLE.
+    assert resolve(DEFAULT_TABLE, pixels, CUSTOM) == DERIVED
+    assert resolve("", pixels, CUSTOM) == CUSTOM
+
+
 def test_disabled_result_explains_why():
-    result = nifti_config.resolve_nifti_table("", DEFAULT_TABLE, "", is_valid)
+    result = nifti_config.resolve_nifti_table("", DEFAULT_TABLE, "")
     assert result.table is None
-    assert "empty" in result.reason
+    assert result.reason == "NIFTI_SEGMENTATION_TABLE is set to empty"
+
+
+# ---------------------------------------------------------------------------
+# Reading the environment (the "unset" vs "set to empty" distinction)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "environ, cookie, expected",
+    [
+        ({PIXELS: DEFAULT_TABLE}, "", DERIVED),  # NIFTI_SEGMENTATION_TABLE not set
+        ({PIXELS: DEFAULT_TABLE, NIFTI: ""}, "", None),  # set to empty: off
+        ({PIXELS: DEFAULT_TABLE, NIFTI: "  "}, "", None),
+        ({PIXELS: DEFAULT_TABLE, NIFTI: ""}, OTHER_TABLE, None),
+        ({PIXELS: DEFAULT_TABLE, NIFTI: DERIVED}, "", DERIVED),  # what the installer writes
+        ({PIXELS: DEFAULT_TABLE, NIFTI: CUSTOM}, "", CUSTOM),
+        ({PIXELS: DEFAULT_TABLE, NIFTI: "{NIFTI_SEGMENTATION_TABLE}"}, "", DERIVED),
+        ({}, "", None),
+        ({}, None, None),
+    ],
+)
+def test_resolve_from_env(environ, cookie, expected):
+    assert nifti_config.resolve_from_env(environ, cookie).table == expected
+
+
+# ---------------------------------------------------------------------------
+# Skipped inputs and logging
+# ---------------------------------------------------------------------------
+
+
+def test_off_switch_does_not_validate_the_cookie():
+    result = nifti_config.resolve_nifti_table("not a table", DEFAULT_TABLE, "")
+    assert result.table is None
+    assert result.skipped == ()
+
+
+def test_skipped_inputs_are_reported_once_each():
+    result = nifti_config.resolve_nifti_table(
+        "not a table", "{PIXELS_TABLE}", "{NIFTI_SEGMENTATION_TABLE}"
+    )
+    assert result.table is None
+    assert result.skipped == (
+        (COOKIE, "not a table"),
+        (NIFTI, "{NIFTI_SEGMENTATION_TABLE}"),
+        (PIXELS, "{PIXELS_TABLE}"),
+    )
+
+
+def test_inputs_after_the_winning_rule_are_not_reported():
+    result = nifti_config.resolve_nifti_table("", DEFAULT_TABLE, CUSTOM)
+    assert result.table == CUSTOM
+    assert result.skipped == ()
+
+
+def test_log_skipped_warns_once_per_bad_setting(caplog):
+    logger = logging.getLogger("test.nifti_gate")
+    warned = set()
+    result = nifti_config.resolve_from_env(
+        {PIXELS: DEFAULT_TABLE, NIFTI: "{NIFTI_SEGMENTATION_TABLE}"}, ""
+    )
+    with caplog.at_level(logging.DEBUG, logger="test.nifti_gate"):
+        for _ in range(3):  # three requests
+            nifti_config.log_skipped(result, logger, warned)
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "{NIFTI_SEGMENTATION_TABLE}" in warnings[0].getMessage()
+
+
+def test_log_skipped_reports_bad_cookies_at_debug_only(caplog):
+    logger = logging.getLogger("test.nifti_gate")
+    result = nifti_config.resolve_from_env({PIXELS: DEFAULT_TABLE}, "not a table")
+    with caplog.at_level(logging.DEBUG, logger="test.nifti_gate"):
+        nifti_config.log_skipped(result, logger, set())
+    assert [r.levelno for r in caplog.records] == [logging.DEBUG]
+
+
+# ---------------------------------------------------------------------------
+# Default installs behave as before
+# ---------------------------------------------------------------------------
 
 
 def _legacy_resolve(cookie, pixels, setting):
     """The pre-fix ``_resolve_table`` logic, used to prove default installs are unchanged."""
     for candidate in (cookie.strip(), pixels.strip()):
-        if candidate and is_valid(candidate):
+        if candidate and identifiers.is_valid_table_name(candidate):
             return nifti_config.derive_nifti_table(candidate)
     return (setting or "").strip() or None
 
@@ -113,3 +187,28 @@ def test_default_install_behaves_as_before(cookie):
 
 def test_derive_nifti_table():
     assert nifti_config.derive_nifti_table("a.b.c") == "a.b.nifti_segmentations"
+
+
+# ---------------------------------------------------------------------------
+# Table-name validation (utils/identifiers.py)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["a.b.c", "my-cat.my_schema.t1", "`a`.`b`.`c`"])
+def test_valid_table_names(name):
+    assert identifiers.validate_table_name(name) == name
+
+
+@pytest.mark.parametrize("name", ["", "a.b", "a.b.c.d", "a.b.c; DROP TABLE t", "{PIXELS_TABLE}"])
+def test_invalid_table_names(name):
+    assert not identifiers.is_valid_table_name(name)
+    with pytest.raises(ValueError):
+        identifiers.validate_table_name(name)
+
+
+def test_sql_client_reexports_the_same_validation():
+    pytest.importorskip("databricks.sql")  # the gateway's SQL connector, not a dev dependency
+    from utils import sql_client
+
+    assert sql_client.validate_table_name is identifiers.validate_table_name
+    assert sql_client._TABLE_NAME_RE is identifiers.TABLE_NAME_RE

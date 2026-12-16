@@ -574,7 +574,24 @@ env:
 Invalid table names are skipped and the next rule applies. With nothing usable,
 the routes are disabled. The bundle default for `nifti_segmentation_table` is
 the same name rule 4 derives, so default installs resolve the same table either
-way. The decision is unit-tested in `tests/apps/test_nifti_gate.py`.
+way.
+
+Notes:
+
+- A `NIFTI_SEGMENTATION_TABLE` that isn't set at all is not the off switch: the
+  table is derived as in rule 4. Only an empty value disables the routes.
+- When `DATABRICKS_PIXELS_TABLE` is unset or invalid (for example the unreplaced
+  `{PIXELS_TABLE}` placeholder when the app is deployed without the installer),
+  no cookie can be recognized as the default table, so any valid cookie wins over
+  a custom `NIFTI_SEGMENTATION_TABLE`. The installer always sets it.
+- An invalid `NIFTI_SEGMENTATION_TABLE` or `DATABRICKS_PIXELS_TABLE` is logged as
+  a warning once per value; an invalid cookie is logged at debug level. Nothing
+  is validated or logged when the routes are off.
+- Table names are validated by `utils/identifiers.py`, shared with
+  `utils/sql_client.py`.
+
+The decision, including how the environment is read, is unit-tested in
+`tests/apps/test_nifti_gate.py`.
 
 
 ### OHIF viewer (`apps/dicom-web/ohif/app-config.js`)
@@ -712,6 +729,8 @@ src/dbx/pixels/resources/sql/
 apps/dicom-web-gateway/
   app.py                                  # Two FastAPI routes (NIfTI Overlay tag)
   app-config.yml                          # NIFTI_SEGMENTATION_TABLE env var template
+  utils/nifti_config.py                   # Table choice + off switch (reads the env)
+  utils/identifiers.py                    # Table-name validation (shared with sql_client)
   utils/queries_nifti.py                  # Parameterized SQL builders
   utils/handlers/__init__.py              # Re-exports nifti_related, nifti_fetch
   utils/handlers/_nifti.py                # Handler implementation
@@ -724,6 +743,8 @@ apps/dicom-web/
 databricks.yml                            # nifti_segmentation_table bundle variable
 resources/install-job.yml                 # nifti_segmentation_table job parameter
 install/deploy-gateway.ipynb              # Widget + app.yml substitution
+
+tests/apps/test_nifti_gate.py             # Unit tests for nifti_config + identifiers
 ```
 
 For the broader DICOMweb architecture (QIDO/WADO/STOW, caching tiers,

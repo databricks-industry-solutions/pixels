@@ -22,7 +22,6 @@ Authorization modes (controlled by ``DICOMWEB_USE_USER_AUTH`` env var):
 
 import os
 import queue
-import re
 import threading
 import time
 from collections.abc import Iterator
@@ -34,6 +33,7 @@ from fastapi import HTTPException
 
 from dbx.pixels.logging import LoggerProvider
 
+from .identifiers import TABLE_NAME_RE, validate_table_name  # noqa: F401 (re-exported)
 from .request_ctx import current_request_id
 
 logger = LoggerProvider("DICOMweb.SQL")
@@ -48,22 +48,9 @@ USE_USER_AUTH: bool = os.getenv("DICOMWEB_USE_USER_AUTH", "true").lower() == "tr
 # Table-name validation (identifiers can't be parameterized)
 # ---------------------------------------------------------------------------
 
-_TABLE_NAME_RE = re.compile(r"^[\w\-\`]+\.[\w\-\`]+\.[\w\-\`]+$")
-
-
-def validate_table_name(name: str) -> str:
-    """
-    Validate that *name* looks like ``catalog.schema.table``.
-
-    Table names are SQL identifiers and **cannot** be sent as bind parameters,
-    so we must verify them before interpolation to prevent injection.
-    """
-    if not _TABLE_NAME_RE.match(name):
-        raise ValueError(
-            f"Invalid table name '{name}'. "
-            "Expected format: catalog.schema.table (alphanumeric, underscores, hyphens)."
-        )
-    return name
+# Defined in utils/identifiers.py (no dependencies, so it can be unit-tested on its
+# own) and re-exported here for existing callers.
+_TABLE_NAME_RE = TABLE_NAME_RE
 
 
 # ---------------------------------------------------------------------------
