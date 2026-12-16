@@ -1,11 +1,12 @@
 """
 Unit tests for the NIfTI overlay table resolution (``utils/nifti_config.py``).
 
-These tests need no Databricks workspace. They import ``utils.nifti_config`` and
-``utils.identifiers`` directly (the same way the gateway's other tests import
-``utils.dicom_io``), never the handlers package, which pulls in the gateway's full
-dependency set and connects to Lakebase at import time when Lakebase settings are
-present.
+These tests need no Databricks workspace. They put the gateway app on ``sys.path``
+and import ``utils.nifti_config`` and ``utils.identifiers`` (the same way the
+gateway's other tests import ``utils.dicom_io``). That runs ``utils/__init__.py``,
+which imports ``dbx.pixels.logging`` from the dev install, but never the handlers
+package, which pulls in the gateway's SQL, SDK and web dependencies and connects
+to Lakebase at import time when Lakebase settings are present.
 """
 
 import logging
@@ -25,6 +26,8 @@ DERIVED = "main.pixels.nifti_segmentations"
 OTHER_TABLE = "other.imaging.object_catalog"
 OTHER_DERIVED = "other.imaging.nifti_segmentations"
 CUSTOM = "main.pixels.my_masks"
+CUSTOM_TABLE = "x.y.object_catalog"  # an install that overrides `table` only
+AUTO = nifti_config.AUTO
 NIFTI = nifti_config.NIFTI_SETTING
 PIXELS = nifti_config.PIXELS_TABLE_SETTING
 COOKIE = nifti_config.COOKIE
@@ -44,6 +47,12 @@ def resolve(cookie, pixels, setting):
     [
         # Gateways deployed before NIFTI_SEGMENTATION_TABLE existed: unchanged.
         ("", DEFAULT_TABLE, None, DERIVED),
+        # "auto" (the bundle default) means the same as not set.
+        ("", DEFAULT_TABLE, AUTO, DERIVED),
+        ("", DEFAULT_TABLE, " AUTO ", DERIVED),
+        (OTHER_TABLE, DEFAULT_TABLE, AUTO, OTHER_DERIVED),
+        ("", CUSTOM_TABLE, AUTO, "x.y.nifti_segmentations"),
+        ("", "", AUTO, None),
         # The documented off switch works, whatever else is set.
         ("", DEFAULT_TABLE, "", None),
         ("", DEFAULT_TABLE, "   ", None),
@@ -101,7 +110,8 @@ def test_disabled_result_explains_why():
         ({PIXELS: DEFAULT_TABLE, NIFTI: ""}, "", None),  # set to empty: off
         ({PIXELS: DEFAULT_TABLE, NIFTI: "  "}, "", None),
         ({PIXELS: DEFAULT_TABLE, NIFTI: ""}, OTHER_TABLE, None),
-        ({PIXELS: DEFAULT_TABLE, NIFTI: DERIVED}, "", DERIVED),  # what the installer writes
+        ({PIXELS: DEFAULT_TABLE, NIFTI: AUTO}, "", DERIVED),  # what the installer writes
+        ({PIXELS: DEFAULT_TABLE, NIFTI: DERIVED}, "", DERIVED),
         ({PIXELS: DEFAULT_TABLE, NIFTI: CUSTOM}, "", CUSTOM),
         ({PIXELS: DEFAULT_TABLE, NIFTI: "{NIFTI_SEGMENTATION_TABLE}"}, "", DERIVED),
         ({}, "", None),
@@ -176,13 +186,20 @@ def _legacy_resolve(cookie, pixels, setting):
     return (setting or "").strip() or None
 
 
-@pytest.mark.parametrize("cookie", ["", DEFAULT_TABLE, OTHER_TABLE, "not a table"])
-def test_default_install_behaves_as_before(cookie):
-    # The installer sets NIFTI_SEGMENTATION_TABLE to the bundle default, which is the
-    # derived name, so every cookie case must resolve exactly as the old code did.
-    assert resolve(cookie, DEFAULT_TABLE, DERIVED) == _legacy_resolve(
-        cookie, DEFAULT_TABLE, DERIVED
-    )
+@pytest.mark.parametrize("pixels", [DEFAULT_TABLE, CUSTOM_TABLE])
+@pytest.mark.parametrize("cookie", ["", DEFAULT_TABLE, CUSTOM_TABLE, OTHER_TABLE, "not a table"])
+def test_installs_that_dont_set_the_variable_behave_as_before(cookie, pixels):
+    # The installer writes the bundle default, "auto". Every case, including installs
+    # that override `table` only, must resolve exactly as the old code did.
+    assert resolve(cookie, pixels, AUTO) == _legacy_resolve(cookie, pixels, AUTO)
+
+
+def test_custom_table_override_uses_the_table_schema():
+    # Review finding: with `--var table=x.y.object_catalog` and catalog/schema left at
+    # their defaults, init-schema creates x.y.nifti_segmentations. "auto" must find it.
+    assert resolve("", CUSTOM_TABLE, AUTO) == "x.y.nifti_segmentations"
+    # An explicit name still wins, even if it's in another schema.
+    assert resolve("", CUSTOM_TABLE, DERIVED) == DERIVED
 
 
 def test_derive_nifti_table():

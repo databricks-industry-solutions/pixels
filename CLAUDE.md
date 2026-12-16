@@ -172,7 +172,7 @@ Defined in `databricks.yml`. Override with `--var key=value`.
 | `serving_workload_type` | `""` (auto: GPU_MEDIUM on AWS/GCP, GPU_LARGE then GPU_SMALL on Azure) |
 | `model_uc_name` | `${catalog}.${schema}.monai_pixels_model` |
 | `lakebase_instance_name` | `pixels-lakebase` |
-| `nifti_segmentation_table` | `${catalog}.${schema}.nifti_segmentations` (routes on). Set to `""` to disable `/api/dicomweb/nifti/*`. |
+| `nifti_segmentation_table` | `auto` (routes on, using `nifti_segmentations` in the same schema as `table`). Set to `""` to disable `/api/dicomweb/nifti/*`, or to a table name. |
 
 ## Install Job Task DAG (15 tasks)
 
@@ -224,9 +224,11 @@ locally with no workspace:
 make unit                                 # = .venv/bin/pytest -m "not spark" --import-mode=importlib tests
 ```
 
-`tests/apps/` holds gateway tests that load app modules by file path, so they
-don't import the gateway's handlers package (which connects to Lakebase at
-import time when Lakebase settings are present).
+`tests/apps/` holds gateway tests. They put `apps/dicom-web-gateway` on
+`sys.path` and import single `utils` modules (which also runs `utils/__init__.py`
+and its `dbx.pixels.logging` import), but not the handlers package, which needs
+the gateway's SQL and web dependencies and connects to Lakebase at import time
+when Lakebase settings are present.
 
 ### Post-Install Integration Tests
 
@@ -309,9 +311,10 @@ Expected: `/health` returns OK, `/api/dicomweb/studies` returns study JSON with 
 
 #### 4b. Gateway App — NIfTI Overlay routes (optional)
 
-The routes are on by default: `nifti_segmentation_table` defaults to
-`${catalog}.${schema}.nifti_segmentations`. Skip this test only when the bundle
-variable was set to `""` (the routes then return 404 by design).
+The routes are on by default: `nifti_segmentation_table` defaults to `auto`,
+which uses `nifti_segmentations` in the same schema as `table`. Skip this test
+only when the bundle variable was set to `""` (the routes then return 404 by
+design).
 
 ```bash
 # Both routes require auth even in app-auth mode; supply a Bearer token.

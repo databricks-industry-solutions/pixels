@@ -1,16 +1,19 @@
 """
 Decide which Delta table backs the NIfTI overlay routes.
 
-Imports only the standard library and :mod:`utils.identifiers`, so the decision,
-including how the environment is read, can be unit-tested without importing the
-handlers package. That package pulls in the gateway's full dependency set, and
-connects to Lakebase at import time when Lakebase settings are present.
+This module imports only the standard library and :mod:`utils.identifiers`.
+Importing it runs ``utils/__init__.py`` (which imports ``dbx.pixels.logging``) but
+not the handlers package, so the decision, including how the environment is read,
+can be unit-tested without the gateway's SQL, SDK and web dependencies. The
+handlers package connects to Lakebase at import time when Lakebase settings are
+present.
 
 Precedence, highest first:
 
 1. ``NIFTI_SEGMENTATION_TABLE`` set to an empty string → routes disabled. This is
    the documented off switch (``nifti_segmentation_table=""``) and wins over
-   everything else. A variable that isn't set at all is *not* the off switch.
+   everything else. A variable that isn't set at all, or is set to ``auto`` (the
+   bundle default), is *not* the off switch: it means "derive the table" (rule 4).
 2. A ``pixels_table`` cookie naming a table *other than* ``DATABRICKS_PIXELS_TABLE``
    (compared ignoring case and backticks, as Unity Catalog does)
    → ``<catalog>.<schema>.nifti_segmentations`` derived from the cookie. This keeps
@@ -18,14 +21,15 @@ Precedence, highest first:
    table's overlays. When ``DATABRICKS_PIXELS_TABLE`` is unset or invalid, every
    valid cookie counts as "another table" and wins over rule 3.
 3. ``NIFTI_SEGMENTATION_TABLE`` naming a table → that table.
-4. ``DATABRICKS_PIXELS_TABLE`` → the derived name, as before this change. This also
-   covers gateways where ``NIFTI_SEGMENTATION_TABLE`` isn't set at all.
+4. ``DATABRICKS_PIXELS_TABLE`` → the derived name, as before this change. This
+   covers ``NIFTI_SEGMENTATION_TABLE`` set to ``auto`` or not set at all.
 
 Invalid table names are skipped, the next rule applies, and the skipped inputs are
 returned so the caller can log them. With nothing usable, the routes are disabled.
 
-The bundle default for ``nifti_segmentation_table`` equals the derived name, so
-default installs resolve to the same table as before.
+The bundle default for ``nifti_segmentation_table`` is ``auto``, so installs that
+don't set it resolve the same table as before this change, including installs that
+override ``table``.
 """
 
 import logging
@@ -38,6 +42,8 @@ DEFAULT_NIFTI_TABLE_NAME = "nifti_segmentations"
 COOKIE = "pixels_table cookie"
 NIFTI_SETTING = "NIFTI_SEGMENTATION_TABLE"
 PIXELS_TABLE_SETTING = "DATABRICKS_PIXELS_TABLE"
+# NIFTI_SEGMENTATION_TABLE value meaning "derive the table from DATABRICKS_PIXELS_TABLE".
+AUTO = "auto"
 
 
 class NiftiTableResolution(NamedTuple):
@@ -70,12 +76,14 @@ def resolve_nifti_table(
     Args:
         cookie_table: The request's ``pixels_table`` cookie, or ``""``/``None``.
         pixels_table: ``DATABRICKS_PIXELS_TABLE``, or ``""``/``None``.
-        nifti_setting: ``NIFTI_SEGMENTATION_TABLE``. ``None`` means the variable
-            isn't set; ``""`` means it's set to empty (the off switch).
+        nifti_setting: ``NIFTI_SEGMENTATION_TABLE``. ``None`` (not set) and ``auto``
+            mean "derive the table"; ``""`` means it's set to empty (the off switch).
     """
     if nifti_setting is not None and nifti_setting.strip() == "":
         # Off: nothing else is consulted (or validated, or logged).
         return NiftiTableResolution(None, f"{NIFTI_SETTING} is set to empty")
+    if nifti_setting is not None and nifti_setting.strip().lower() == AUTO:
+        nifti_setting = None
 
     cookie_table = (cookie_table or "").strip()
     pixels_table = (pixels_table or "").strip()
@@ -109,7 +117,8 @@ def resolve_from_env(
     """Read the settings from *environ* (normally ``os.environ``) and resolve the table.
 
     ``NIFTI_SEGMENTATION_TABLE`` is read with ``.get()`` so that "not set" (``None``,
-    fall back to the derived name) stays distinct from "set to empty" (the off switch).
+    fall back to the derived name, like ``auto``) stays distinct from "set to empty"
+    (the off switch).
     """
     return resolve_nifti_table(
         cookie_table=cookie_table,

@@ -1,9 +1,10 @@
 """
 Unity Catalog table-name validation for the gateway.
 
-Standard library only, so it can be imported (and unit-tested) without the
-gateway's SQL, SDK, or web dependencies. :mod:`utils.sql_client` re-exports
-:func:`validate_table_name` for existing callers.
+This module imports only the standard library, so it can be imported (and
+unit-tested) without the gateway's SQL, SDK, or web dependencies. Importing it
+still runs ``utils/__init__.py``, which imports ``dbx.pixels.logging``.
+:mod:`utils.sql_client` re-exports :func:`validate_table_name` for existing callers.
 """
 
 import re

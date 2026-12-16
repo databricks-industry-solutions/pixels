@@ -34,7 +34,8 @@ Environment variables (set in ``app.yml``)::
                                     and GET /api/dicomweb/nifti/fetch. The
                                     routes are always registered. Set to ""
                                     to disable them (they return 404); when
-                                    unset, the table is derived from
+                                    "auto" (the bundle default) or unset, the
+                                    table is derived from
                                     DATABRICKS_PIXELS_TABLE. Full precedence:
                                     utils/nifti_config.py.
 

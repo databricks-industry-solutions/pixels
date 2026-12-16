@@ -505,7 +505,7 @@ succeeded.
 
 | Variable                   | Default | Description                                                                               |
 | -------------------------- | ------- | ----------------------------------------------------------------------------------------- |
-| `nifti_segmentation_table` | `${catalog}.${schema}.nifti_segmentations` | UC Delta table for NIfTI overlay metadata. Set to `""` to disable the `/nifti/*` routes. |
+| `nifti_segmentation_table` | `auto` | UC Delta table for NIfTI overlay metadata. `auto` uses `nifti_segmentations` in the same schema as `table`; set to `""` to disable the `/nifti/*` routes, or to a table name. |
 
 
 Override on the CLI like any other bundle variable:
@@ -532,12 +532,13 @@ parameters:
 The `deploy_gateway` task has a per-run override widget:
 
 ```
-7.0 (optional) UC Delta table for NIfTI segmentation overlays — leave empty to disable /nifti routes
+7.0 (optional) UC Delta table for NIfTI segmentation overlays — auto = nifti_segmentations next to the table; leave empty to disable /nifti routes
 ```
 
-The value is substituted into `app.yml` as `NIFTI_SEGMENTATION_TABLE`. When
-it's empty, the gateway gets an empty `NIFTI_SEGMENTATION_TABLE` and
-`_resolve_table()` returns 404 on every request.
+The widget defaults to `auto`, like the bundle variable. The value is
+substituted into `app.yml` as `NIFTI_SEGMENTATION_TABLE`. When it's empty, the
+gateway gets an empty `NIFTI_SEGMENTATION_TABLE` and `_resolve_table()` returns
+404 on every request.
 
 ### Gateway env vars (`apps/dicom-web-gateway/app-config.yml`)
 
@@ -550,7 +551,7 @@ env:
 
 | Variable                   | Required by NIfTI feature | Notes                                                     |
 | -------------------------- | ------------------------- | --------------------------------------------------------- |
-| `NIFTI_SEGMENTATION_TABLE` | no                        | Empty disables the routes; unset falls back to the name derived from `DATABRICKS_PIXELS_TABLE` |
+| `NIFTI_SEGMENTATION_TABLE` | no                        | Empty disables the routes; `auto` or unset uses the name derived from `DATABRICKS_PIXELS_TABLE` |
 | `DATABRICKS_WAREHOUSE_ID`  | yes                       | Same warehouse used by the rest of the gateway            |
 | `DICOMWEB_USE_USER_AUTH`   | optional                  | `true` (default) for OBO; `false` for SP                  |
 | `DATABRICKS_HOST`          | derived                   | Resolved from the SDK `Config`; explicit override allowed |
@@ -568,18 +569,20 @@ env:
    `{catalog}.{schema}.nifti_segmentations` table next to the cookie's table.
 3. `NIFTI_SEGMENTATION_TABLE` naming a table: that table.
 4. `DATABRICKS_PIXELS_TABLE`: the `{catalog}.{schema}.nifti_segmentations`
-   table next to it. This also covers gateways where `NIFTI_SEGMENTATION_TABLE`
-   isn't set.
+   table next to it. This covers `NIFTI_SEGMENTATION_TABLE` set to `auto` (the
+   bundle default) or not set at all.
 
 Invalid table names are skipped and the next rule applies. With nothing usable,
 the routes are disabled. The bundle default for `nifti_segmentation_table` is
-the same name rule 4 derives, so default installs resolve the same table either
-way.
+`auto`, so installs that don't set it resolve the same table as before,
+including installs that override `table` (whose `nifti_segmentations` table
+`init_schema` creates in the same schema).
 
 Notes:
 
-- A `NIFTI_SEGMENTATION_TABLE` that isn't set at all is not the off switch: the
-  table is derived as in rule 4. Only an empty value disables the routes.
+- A `NIFTI_SEGMENTATION_TABLE` that is `auto` or isn't set at all is not the
+  off switch: the table is derived as in rule 4. Only an empty value disables
+  the routes.
 - When `DATABRICKS_PIXELS_TABLE` is unset or invalid (for example the unreplaced
   `{PIXELS_TABLE}` placeholder when the app is deployed without the installer),
   no cookie can be recognized as the default table, so any valid cookie wins over
@@ -587,6 +590,12 @@ Notes:
 - An invalid `NIFTI_SEGMENTATION_TABLE` or `DATABRICKS_PIXELS_TABLE` is logged as
   a warning once per value; an invalid cookie is logged at debug level. Nothing
   is validated or logged when the routes are off.
+- The cookie is chosen by the user. When the gateway runs as its own service
+  principal (`DICOMWEB_USE_USER_AUTH=false`), a user can therefore point it at
+  any `{catalog}.{schema}.nifti_segmentations` table that principal can read.
+  QIDO-RS and WADO-RS take their table from the same cookie, so this applies to
+  the whole gateway, not just these routes. With user authorization (the
+  installer's default), the user's own Unity Catalog permissions apply.
 - Table names are validated by `utils/identifiers.py`, shared with
   `utils/sql_client.py`.
 
@@ -627,8 +636,8 @@ the backend routes.
 ## 12. Deployment
 
 The routes are **on by default**: `init_schema` creates
-`{catalog}.{schema}.nifti_segmentations`, and `nifti_segmentation_table`
-defaults to that name. The routes return empty results until an ingest
+`nifti_segmentations` in the same schema as `table`, and
+`nifti_segmentation_table` defaults to `auto`, which uses that table. The routes return empty results until an ingest
 pipeline writes rows. The OHIF panel is controlled separately (step 5).
 
 ### Step-by-step
