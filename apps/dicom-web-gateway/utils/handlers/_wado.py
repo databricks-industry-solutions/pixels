@@ -4,16 +4,23 @@ WADO-RS / WADO-URI / Path-resolution / Prime handlers.
 * GET  /api/dicomweb/studies/{study}/series/{series}/metadata
 * GET  /api/dicomweb/studies/{study}/series/{series}/instances/{instance}
 * GET  /api/dicomweb/studies/{…}/instances/{instance}/frames/{frameList}
+* GET  /api/dicomweb/studies/{…}/instances/{instance}/bulkdata/{tagPath}
 * GET  /api/dicomweb/wado?requestType=WADO&studyUID=…&objectUID=…
 * POST /api/dicomweb/resolve_paths
 * POST /api/dicomweb/prime
 """
 
 import concurrent.futures
+import inspect
 import json
+import os
+import threading
 import time
 import uuid
+import zlib
+from collections.abc import Iterable, Iterator
 
+import anyio
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import iterate_in_threadpool
@@ -30,6 +37,101 @@ from ._common import get_dicomweb_wrapper, lb_utils
 
 logger = LoggerProvider("DICOMweb.WADO")
 
+# Native (uncompressed) pixel data compresses ~2.5x with gzip level 1 at a few
+# ms per MB, which matters for large raw frames (e.g. ultrasound cine).
+# Encapsulated syntaxes (JPEG, J2K, HTJ2K, …) are already compressed and are
+# sent as-is.  ``PIXELS_FRAME_GZIP_LEVEL=0`` disables frame compression.
+_UNCOMPRESSED_TRANSFER_SYNTAXES = frozenset(
+    {
+        "1.2.840.10008.1.2",  # Implicit VR Little Endian
+        "1.2.840.10008.1.2.1",  # Explicit VR Little Endian
+        "1.2.840.10008.1.2.2",  # Explicit VR Big Endian
+    }
+)
+try:
+    _FRAME_GZIP_LEVEL = min(9, max(0, int(os.getenv("PIXELS_FRAME_GZIP_LEVEL", "1"))))
+except ValueError:
+    _FRAME_GZIP_LEVEL = 1
+
+
+# Frame responses pull from a blocking generator (it may wait up to minutes for
+# a progressive stream to reach the frame).  They get their own thread
+# limiter so they can never use up the default AnyIO limiter that every
+# other sync route (QIDO, metadata, ...) needs.
+try:
+    _FRAME_THREAD_TOKENS = max(1, int(os.getenv("DICOMWEB_FRAME_THREAD_TOKENS", "96")))
+except ValueError:
+    _FRAME_THREAD_TOKENS = 96
+_frame_limiter: anyio.CapacityLimiter | None = None
+
+# anyio >= 4.1 renamed ``cancellable`` to ``abandon_on_cancel``.
+_ABANDON_KW = (
+    "abandon_on_cancel"
+    if "abandon_on_cancel" in inspect.signature(anyio.to_thread.run_sync).parameters
+    else "cancellable"
+)
+_DONE = object()
+
+
+def frame_limiter() -> anyio.CapacityLimiter:
+    """Thread limiter for frame requests (created lazily inside the event loop)."""
+    global _frame_limiter
+    if _frame_limiter is None:
+        _frame_limiter = anyio.CapacityLimiter(_FRAME_THREAD_TOKENS)
+    return _frame_limiter
+
+
+async def _iterate_frames(body: Iterator[bytes], cancel: threading.Event):
+    """Async view of the blocking frame generator.
+
+    Each ``next()`` runs in a thread from the frame limiter.  When the
+    client disconnects, Starlette cancels this iterator; the pending thread
+    call is abandoned (its limiter token is released at once) and *cancel*
+    is set so the generator's waits return within ``_CANCEL_POLL_S``
+    instead of holding the thread until their timeout.
+    """
+    limiter = frame_limiter()
+    try:
+        while True:
+            chunk = await anyio.to_thread.run_sync(
+                next, body, _DONE, limiter=limiter, **{_ABANDON_KW: True}
+            )
+            if chunk is _DONE:
+                return
+            yield chunk
+    finally:
+        cancel.set()
+
+
+def _accepts_gzip(request: Request) -> bool:
+    """True if ``Accept-Encoding`` allows gzip with q > 0.
+
+    An explicit ``gzip`` entry takes precedence over the ``*`` wildcard.
+    """
+    qvalues: dict[str, float] = {}
+    for coding in request.headers.get("accept-encoding", "").lower().split(","):
+        name, _, params = coding.partition(";")
+        q = 1.0
+        for param in params.split(";"):
+            key, _, value = param.partition("=")
+            if key.strip() == "q":
+                try:
+                    q = float(value)
+                except ValueError:
+                    q = 0.0
+        qvalues[name.strip()] = q
+    return qvalues.get("gzip", qvalues.get("*", 0.0)) > 0
+
+
+def _gzip_stream(chunks: Iterable[bytes], level: int) -> Iterator[bytes]:
+    """Gzip *chunks* incrementally, yielding compressed output as it is produced."""
+    compressor = zlib.compressobj(level, zlib.DEFLATED, 31)
+    for chunk in chunks:
+        out = compressor.compress(chunk)
+        if out:
+            yield out
+    yield compressor.flush()
+
 
 # ---------------------------------------------------------------------------
 # WADO-RS handlers
@@ -42,8 +144,9 @@ def dicomweb_wado_series_metadata(
 ) -> StreamingResponse:
     """GET /api/dicomweb/studies/{study}/series/{series}/metadata
 
-    Streams the JSON array directly from Arrow batches — the ``meta``
-    column is already valid JSON so no parse/serialize round-trip is needed.
+    Streams the JSON array from Arrow batches.  Each ``meta`` is slimmed on
+    the warehouse and filtered per instance (``filter_dicom_json``), with
+    oversized binary values replaced by ``BulkDataURI`` references.
     """
     logger.debug(
         "WADO_METADATA req_id=%s study=%s series=%s",
@@ -125,6 +228,56 @@ def dicomweb_wado_instance(
 
 
 @timing_decorator
+def dicomweb_wado_bulkdata(
+    request: Request,
+    study_instance_uid: str,
+    series_instance_uid: str,
+    sop_instance_uid: str,
+    tag_path: str,
+) -> Response:
+    """GET /api/dicomweb/studies/{study}/series/{series}/instances/{instance}/bulkdata/{tagPath}
+
+    Returns the bytes of one oversized element that the metadata routes
+    replaced with a ``BulkDataURI``.  Single part ``application/octet-stream``
+    by default (what OHIF requests with ``singlepart: bulkdata``), or
+    ``multipart/related`` when the ``Accept`` header asks for it.
+    """
+    try:
+        wrapper = get_dicomweb_wrapper(request)
+        data = wrapper.retrieve_bulkdata(
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            tag_path,
+        )
+    except Exception:
+        logger.error(
+            "WADO_BULKDATA_FAIL req_id=%s study=%s series=%s instance=%s tag_path=%s",
+            current_request_id(),
+            study_instance_uid,
+            series_instance_uid,
+            sop_instance_uid,
+            tag_path,
+            exc_info=True,
+        )
+        raise
+    headers = {"Cache-Control": "private, max-age=3600"}
+    if "multipart/related" in request.headers.get("accept", "").lower():
+        boundary = f"BOUNDARY_{uuid.uuid4()}"
+        body = (
+            f"--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n".encode()
+            + data
+            + f"\r\n--{boundary}--\r\n".encode()
+        )
+        return Response(
+            content=body,
+            media_type=f"multipart/related; type=application/octet-stream; boundary={boundary}",
+            headers=headers,
+        )
+    return Response(content=data, media_type="application/octet-stream", headers=headers)
+
+
+@timing_decorator
 def dicomweb_wado_instance_frames(
     request: Request,
     study_instance_uid: str,
@@ -154,6 +307,7 @@ def dicomweb_wado_instance_frames(
         frame_numbers,
     )
 
+    cancel = threading.Event()
     try:
         # BOT resolution (cache/compute) happens eagerly — errors surface now
         frame_stream, transfer_syntax_uid = wrapper.retrieve_instance_frames(
@@ -161,6 +315,7 @@ def dicomweb_wado_instance_frames(
             series_instance_uid,
             sop_instance_uid,
             frame_numbers,
+            cancel=cancel,
         )
 
         mime_type = TRANSFER_SYNTAX_TO_MIME.get(transfer_syntax_uid, "application/octet-stream")
@@ -180,12 +335,24 @@ def dicomweb_wado_instance_frames(
                 yield part_header.encode() + frame_data + b"\r\n"
             yield f"--{boundary}--\r\n".encode()
 
+        body = multipart_generator()
+        headers = {"Cache-Control": "private, max-age=3600"}
+        if (
+            _FRAME_GZIP_LEVEL
+            and transfer_syntax_uid in _UNCOMPRESSED_TRANSFER_SYNTAXES
+            and _accepts_gzip(request)
+        ):
+            body = _gzip_stream(body, _FRAME_GZIP_LEVEL)
+            headers["Content-Encoding"] = "gzip"
+            headers["Vary"] = "Accept-Encoding"
+
         return StreamingResponse(
-            iterate_in_threadpool(multipart_generator()),
+            _iterate_frames(body, cancel),
             media_type=f"multipart/related; type={mime_type}; boundary={boundary}",
-            headers={"Cache-Control": "private, max-age=3600"},
+            headers=headers,
         )
     except Exception:
+        cancel.set()
         logger.error(
             "WADO_FRAMES_FAIL req_id=%s study=%s series=%s instance=%s frames=%s",
             current_request_id(),
@@ -311,11 +478,13 @@ def dicomweb_wado_uri(request: Request) -> StreamingResponse | Response:
 
         logger.info(f"WADO-URI: frame {frame_number} requested")
 
+        cancel = threading.Event()
         frame_stream, transfer_syntax_uid = wrapper.retrieve_instance_frames(
             study_uid,
             series_uid,
             object_uid,
             [frame_number],
+            cancel=cancel,
         )
 
         mime_type = TRANSFER_SYNTAX_TO_MIME.get(
@@ -335,7 +504,7 @@ def dicomweb_wado_uri(request: Request) -> StreamingResponse | Response:
             yield f"--{boundary}--\r\n".encode()
 
         return StreamingResponse(
-            iterate_in_threadpool(single_frame_generator()),
+            _iterate_frames(single_frame_generator(), cancel),
             media_type=(f"multipart/related; type={mime_type}; boundary={boundary}"),
             headers={"Cache-Control": "private, max-age=3600"},
         )

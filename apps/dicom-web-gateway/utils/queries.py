@@ -14,8 +14,10 @@ See: https://docs.databricks.com/aws/en/dev-tools/python-sql-connector
 """
 
 import os
+import re
 from typing import Any, Dict
 
+from .dicom_tags import BULKDATA_UID_PATTERN, INLINE_ALWAYS_TAGS
 from .sql_client import validate_table_name
 
 # ---------------------------------------------------------------------------
@@ -30,6 +32,77 @@ try:
     _QIDO_MAX_LIMIT = max(1, int(os.getenv("PIXELS_QIDO_MAX_LIMIT", "1000")))
 except (TypeError, ValueError):
     _QIDO_MAX_LIMIT = 1000
+
+
+# ---------------------------------------------------------------------------
+# WADO-RS metadata guardrail
+# ---------------------------------------------------------------------------
+# Ingestion stores binary elements (OB/OW/UN/…) inline as base64, so vendor
+# private blobs can make a single instance's ``meta`` tens of MB (e.g. Hologic
+# tomosynthesis).  The metadata queries replace, on the warehouse, any
+# top-level ``InlineBinary`` element larger than this many characters with a
+# ``BulkDataURI`` (``instances/{sop}/bulkdata/{tag}`` for series metadata,
+# ``series/{series}/instances/{sop}/bulkdata/{tag}`` for study metadata, i.e.
+# relative to the request URL), so the blobs are never transferred to the
+# gateway and clients fetch them on demand from the bulkdata route.  Override via
+# ``PIXELS_METADATA_INLINE_BINARY_MAX``.
+try:
+    METADATA_INLINE_BINARY_MAX = max(
+        0, int(os.getenv("PIXELS_METADATA_INLINE_BINARY_MAX", "4096"))
+    )
+except (TypeError, ValueError):
+    METADATA_INLINE_BINARY_MAX = 4096
+
+_SOP_UID_SQL = "meta:['00080018'].Value[0]::string"
+_SERIES_UID_SQL = "meta:['0020000E'].Value[0]::string"
+
+
+def _slim_meta_sql(relative_to: str = "series") -> str:
+    """SQL expression rebuilding ``meta`` as a JSON string without non-DICOM
+    keys, with oversized ``InlineBinary`` elements replaced by a BulkDataURI.
+
+    The URI is relative to the request URL: ``instances/{sop}/…`` for series
+    metadata (*relative_to* ``"series"``), ``series/{series}/instances/{sop}/…``
+    for study metadata (``"study"``).
+
+    ``from_json(..., 'map<string,string>')`` keeps each element's value as raw
+    JSON text, so the other elements are emitted unchanged.  ``SQ`` elements
+    are left to the gateway (``filter_dicom_json``), which rewrites nested
+    values.  If ``from_json`` fails the raw ``meta`` is returned, so an
+    instance is never lost.
+
+    The UIDs and VR come from the DICOM file, so the replacement element is
+    built with ``to_json`` (which escapes them) and is only emitted when the
+    UIDs are plain DICOM UIDs (``BULKDATA_UID_PATTERN``); otherwise the value
+    stays inline.  Keys are validated hex tags and written directly.
+    """
+    inline_always = ", ".join(f"'{t}'" for t in sorted(INLINE_ALWAYS_TAGS))
+    if relative_to == "study":
+        uid_check = (
+            f"{_SOP_UID_SQL} RLIKE '{BULKDATA_UID_PATTERN}' "
+            f"AND {_SERIES_UID_SQL} RLIKE '{BULKDATA_UID_PATTERN}'"
+        )
+        uri_prefix = f"'series/', {_SERIES_UID_SQL}, '/instances/', {_SOP_UID_SQL}"
+    else:
+        uid_check = f"{_SOP_UID_SQL} RLIKE '{BULKDATA_UID_PATTERN}'"
+        uri_prefix = f"'instances/', {_SOP_UID_SQL}"
+    return f"""
+    coalesce(concat('{{', array_join(transform(
+        filter(
+            map_entries(from_json(meta::string, 'map<string,string>')),
+            e -> e.key RLIKE '^[0-9A-Fa-f]{{8}}$'
+        ),
+        e -> concat('"', e.key, '":',
+            IF(length(e.value) > {METADATA_INLINE_BINARY_MAX}
+               AND upper(e.key) NOT IN ({inline_always})
+               AND instr(e.value, '"InlineBinary"') > 0
+               AND get_json_object(e.value, '$.vr') <> 'SQ'
+               AND {uid_check},
+               to_json(named_struct(
+                   'vr', get_json_object(e.value, '$.vr'),
+                   'BulkDataURI', concat({uri_prefix}, '/bulkdata/', e.key))),
+               e.value))
+    ), ','), '}}'), meta::string) AS meta"""
 
 
 # ---------------------------------------------------------------------------
@@ -294,12 +367,12 @@ def build_series_metadata_query(
     Build a WADO-RS query to retrieve raw DICOM JSON metadata for every
     instance in a series.
 
-    Returns only the ``meta`` VARIANT column — the caller streams it
-    directly as JSON without deserialization.
+    Returns one ``meta`` JSON string per instance, slimmed on the warehouse
+    (see ``_slim_meta_sql``).
     """
     validate_table_name(pixels_table)
-    query = """
-    SELECT meta
+    query = f"""
+    SELECT {_slim_meta_sql()}
     FROM IDENTIFIER(%(pixels_table)s)
     WHERE study_uid = %(study_uid)s
       AND series_uid = %(series_uid)s
@@ -320,12 +393,12 @@ def build_study_metadata_query(
     Build a WADO-RS query to retrieve raw DICOM JSON metadata for every
     instance in a study.
 
-    Returns only the ``meta`` VARIANT column — the caller streams it
-    directly as JSON without deserialization.
+    Returns one ``meta`` JSON string per instance, slimmed on the warehouse
+    (see ``_slim_meta_sql``).
     """
     validate_table_name(pixels_table)
-    query = """
-    SELECT meta
+    query = f"""
+    SELECT {_slim_meta_sql("study")}
     FROM IDENTIFIER(%(pixels_table)s)
     WHERE study_uid = %(study_uid)s
     """
@@ -364,6 +437,60 @@ def build_instance_path_query(
         "study_uid": study_instance_uid,
         "series_uid": series_instance_uid,
         "sop_uid": sop_instance_uid,
+    }
+    return query, sql_params
+
+
+BULKDATA_TAG_PATH_RE = re.compile(r"^[0-9A-Fa-f]{8}(/\d{1,6}/[0-9A-Fa-f]{8})*$")
+
+
+def bulkdata_json_path(tag_path: str) -> str:
+    """Translate a bulkdata tag path (``54000100/0/54001010``) to a JSON path
+    (``$.54000100.Value[0].54001010.InlineBinary``).
+
+    Dot notation, because ``get_json_object`` on Databricks SQL does not
+    resolve single-quoted bracket keys; tags are validated hex, so safe.
+
+    Raises ``ValueError`` if *tag_path* is not a valid tag path.
+    """
+    if not BULKDATA_TAG_PATH_RE.match(tag_path):
+        raise ValueError(f"Invalid bulkdata tag path: {tag_path!r}")
+    parts = tag_path.split("/")
+    path = f"$.{parts[0]}"
+    for idx, tag in zip(parts[1::2], parts[2::2]):
+        path += f".Value[{int(idx)}].{tag}"
+    return path + ".InlineBinary"
+
+
+def build_bulkdata_query(
+    pixels_table: str,
+    study_instance_uid: str,
+    series_instance_uid: str,
+    sop_instance_uid: str,
+    tag_path: str,
+) -> tuple[str, dict[str, Any]]:
+    """
+    Build a WADO-RS bulkdata query returning the base64 ``InlineBinary`` of
+    one element (top-level or nested in sequences) of one instance.
+
+    The JSON path is passed as a bind parameter and is built only from a
+    validated *tag_path* (see ``bulkdata_json_path``).
+    """
+    validate_table_name(pixels_table)
+    query = """
+    SELECT get_json_object(meta::string, %(json_path)s) AS value
+    FROM IDENTIFIER(%(pixels_table)s)
+    WHERE study_uid = %(study_uid)s
+      AND series_uid = %(series_uid)s
+      AND meta:['00080018'].Value[0]::String = %(sop_uid)s
+    LIMIT 1
+    """
+    sql_params: dict[str, Any] = {
+        "pixels_table": pixels_table,
+        "study_uid": study_instance_uid,
+        "series_uid": series_instance_uid,
+        "sop_uid": sop_instance_uid,
+        "json_path": bulkdata_json_path(tag_path),
     }
     return query, sql_params
 
