@@ -1,0 +1,42 @@
+/*
+ * Pixels design tokens — single source of truth for the radiology (OHIF) and
+ * pathology (HistomicsUI) viewers and the Pixels app pages.
+ *
+ * Values are taken from the OHIF v3 (ui-next) theme shipped in apps/dicom-web/ohif
+ * (:root HSL tokens converted to hex), so the pathology viewer adopts the look the
+ * DICOM viewer already has. See docs/PATHOLOGY_VIEWER_DESIGN.md.
+ */
+:root {
+  /* Surfaces */
+  --px-bg: #000000;              /* OHIF --background: page / viewport background */
+  --px-surface: #090c2a;         /* OHIF --card: side panels, header */
+  --px-surface-raised: #041c49;  /* OHIF --popover: menus, dialogs, dropdowns */
+  --px-surface-input: #0d326e;   /* OHIF --accent: inputs, hover rows */
+  --px-border: #262626;          /* OHIF --border */
+  --px-border-strong: #252a74;   /* OHIF --input: input outlines */
+
+  /* Text */
+  --px-text: #fafafa;            /* OHIF --foreground */
+  --px-text-muted: #7db3cf;      /* OHIF --muted-foreground: labels, secondary text */
+  --px-text-subtle: #7f94ad;     /* OHIF --neutral */
+
+  /* Accents */
+  --px-primary: #358cfd;         /* OHIF --primary: primary buttons, focus ring */
+  --px-primary-strong: #205497;  /* OHIF --secondary: pressed / selected */
+  --px-highlight: #5bcde6;       /* OHIF --highlight: active tool, selection, links */
+  --px-danger: #7f1d1d;          /* OHIF --destructive */
+
+  /* Categorical palette — annotation / segmentation classes (OHIF --chart-1..5) */
+  --px-cat-1: #2662d9;
+  --px-cat-2: #2eb88a;
+  --px-cat-3: #e88c30;
+  --px-cat-4: #af57db;
+  --px-cat-5: #e23670;
+
+  /* Type & shape */
+  --px-font: Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --px-font-mono: Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --px-font-size: 13px;
+  --px-radius: 0.5rem;           /* OHIF --radius */
+  --px-radius-sm: 0.25rem;
+}

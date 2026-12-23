@@ -1,0 +1,7 @@
+web/node_modules/
+web/.web-sources/
+web/public/static/
+dev/mock_gateway/.data/
+dev/mock_gateway/slides/
+tests/visual/current/
+tests/visual/diff/

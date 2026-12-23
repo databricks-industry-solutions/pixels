@@ -1,0 +1,8 @@
+{
+  "_comment": "Pinned upstream sources for the pathology viewer build. Only the web_client/ folders are used (no Python Girder). Bump deliberately: update version + sha256, run fetch, build, and the visual check (tests/visual).",
+  "wheels": [
+    {"name": "histomicsui", "version": "1.8.1", "file": "histomicsui-1.8.1-py2.py3-none-any.whl", "sha256": "fb61e62e29eaf3641ac352d2f3729c980396911b57e2b6813d4ec001770f9282"},
+    {"name": "girder-large-image", "version": "1.37.0", "file": "girder_large_image-1.37.0-py3-none-any.whl", "sha256": "b14b0d50dc62e2627e0937e34cba3bb2c346d72e71c6d93eb7413fcd13cf3c80"},
+    {"name": "girder-large-image-annotation", "version": "1.37.0", "file": "girder_large_image_annotation-1.37.0-py3-none-any.whl", "sha256": "eceb8c1f03577db9d9042ad218bc94b1a3a3ac911035841214cccac4d0cff6ff"}
+  ]
+}

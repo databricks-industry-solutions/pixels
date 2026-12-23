@@ -1,0 +1,108 @@
+/*
+ * Pixels theme for HistomicsUI 1.8.x — dark, OHIF-aligned.
+ * Loaded LAST in the bundle; overrides Bootstrap 3 + HistomicsUI classes only
+ * (no upstream source edits). Class names are tied to the pinned HistomicsUI
+ * version (VERSIONS.md) — the screenshot check catches drift on upgrade.
+ */
+@import "./pixels-tokens.css";
+
+/* ---------- page ---------- */
+html, body.hui-body, #g-app-body-container, .h-image-body {
+  background: var(--px-bg) !important;
+  color: var(--px-text);
+  font-family: var(--px-font) !important;
+  font-size: var(--px-font-size);
+}
+body.hui-body * { font-family: inherit; }
+a, a:focus { color: var(--px-highlight); }
+a:hover { color: var(--px-text); }
+/* NOTE: leave the map itself transparent: it sits UNDER the side panels at full width,
+   so painting it would hide panel content. The page background shows through. */
+
+/* ---------- header ---------- */
+.navbar.navbar-default {
+  background: var(--px-surface) !important;
+  border: 0;
+  border-bottom: 1px solid var(--px-border);
+  border-radius: 0;
+}
+.navbar-default .navbar-brand, #h-navbar-brand {
+  color: var(--px-text) !important;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.navbar-default .navbar-nav > li > a, .navbar-default .navbar-text,
+.navbar-default .breadcrumb, .navbar-default .breadcrumb a,
+.navbar-default .breadcrumb > li + li:before { color: var(--px-text-muted) !important; }
+.navbar-default .breadcrumb { background: transparent; }
+.navbar-default .breadcrumb > .active, .navbar-default .breadcrumb li:last-child { color: var(--px-text) !important; }
+
+/* ---------- side panels ---------- */
+.h-panel-group-left, .h-panel-group-right, .s-panel-group, .h-control-panel-container {
+  background: var(--px-surface) !important;
+  border-right: 1px solid var(--px-border);
+}
+.s-panel, .s-panel-content { background: transparent !important; color: var(--px-text); }
+.s-panel-title-container, .s-panel-title, .h-panel-title {
+  color: var(--px-text) !important;
+  font-weight: 600;
+  text-transform: none;
+}
+.s-panel-title-container { border-bottom: 1px solid var(--px-border) !important; }
+.s-panel-title-container i, .s-panel-controls i { color: var(--px-text-muted); }
+.h-annotation-group-name, .h-annotation-name, .h-annotation, label, .checkbox label { color: var(--px-text) !important; }
+.h-annotation:hover, .h-annotation.h-highlight { background: var(--px-surface-input) !important; }
+.h-image-coordinates-container, .h-image-coordinates-container * {
+  background: var(--px-surface) !important;
+  color: var(--px-text-muted) !important;
+  border-color: var(--px-border) !important;
+}
+
+/* ---------- buttons ---------- */
+.btn { border-radius: var(--px-radius-sm); }
+.btn-default, .navbar-btn.btn-default, .h-zoom-button, .h-download-button {
+  background: var(--px-surface-raised) !important;
+  border: 1px solid var(--px-border-strong) !important;
+  color: var(--px-text) !important;
+  box-shadow: none !important;
+}
+.btn-default:hover, .btn-default:focus { background: var(--px-surface-input) !important; color: var(--px-text) !important; }
+.btn-default.active, .btn-default:active, .h-draw.active {
+  background: var(--px-primary-strong) !important;
+  border-color: var(--px-highlight) !important;
+  color: var(--px-highlight) !important;
+}
+.btn-primary {
+  background: var(--px-primary) !important;
+  border-color: var(--px-primary) !important;
+  color: #ffffff !important;
+}
+.btn-primary:hover, .btn-primary:focus { filter: brightness(1.1); }
+.btn-danger { background: var(--px-danger) !important; border-color: var(--px-danger) !important; }
+
+/* ---------- inputs ---------- */
+.form-control, .input-group-addon, select, textarea, input[type="text"], input[type="number"] {
+  background: var(--px-surface-input) !important;
+  border: 1px solid var(--px-border-strong) !important;
+  color: var(--px-text) !important;
+  box-shadow: none !important;
+}
+.form-control:focus { border-color: var(--px-primary) !important; outline: none; }
+input[type="range"] { accent-color: var(--px-highlight); background: transparent !important; border: 0 !important; }
+
+/* ---------- dialogs & menus ---------- */
+.modal-content, .dropdown-menu, .popover, .tooltip-inner {
+  background: var(--px-surface-raised) !important;
+  border: 1px solid var(--px-border-strong) !important;
+  color: var(--px-text) !important;
+  border-radius: var(--px-radius);
+}
+.modal-header, .modal-footer { border-color: var(--px-border) !important; }
+.modal-title, .modal-body, .dropdown-menu > li > a { color: var(--px-text) !important; }
+.dropdown-menu > li > a:hover { background: var(--px-surface-input) !important; }
+.close { color: var(--px-text) !important; opacity: 0.7; text-shadow: none; }
+.alert { border-radius: var(--px-radius); }
+
+/* ---------- overlays on the slide ---------- */
+.geojs-scale-widget-bar { stroke: var(--px-text) !important; }
+.geojs-scale-widget-text { fill: var(--px-text) !important; }

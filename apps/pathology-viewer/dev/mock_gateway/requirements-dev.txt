@@ -1,0 +1,7 @@
+# Dev-only mock gateway for the pathology viewer (not deployed). Versions = the ones the spike ran on.
+fastapi==0.165.2
+uvicorn==0.56.0
+openslide-python==1.4.7
+openslide-bin==4.0.1.2
+Pillow==13.0.0
+numpy==2.5.5

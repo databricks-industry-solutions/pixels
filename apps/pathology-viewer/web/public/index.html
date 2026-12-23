@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Pixels | Pathology</title>
+  </head>
+  <body>
+    <div id="g-global-info-apiroot" class="hide">/api/v1</div>
+    <div id="g-global-info-staticroot" class="hide">/static</div>
+    <script src="/static/built/hui.js"></script>
+    <script>
+    $(function () {
+      $('body').addClass('hui-body');
+      girder.router.enabled(false);
+      girder.events.trigger('g:appload.before');
+      var app = new girder.plugins.histomicsui.App({
+        el: 'body', parentView: null,
+        brandName: 'Pixels  |  Pathology', brandColor: '#090c2a', bannerColor: '#090c2a',
+        helpURL: '', helpTooltip: '', helpText: ''
+      });
+      app.bindRoutes();
+      girder.events.trigger('g:appload.after');
+    });
+    </script>
+  </body>
+</html>
