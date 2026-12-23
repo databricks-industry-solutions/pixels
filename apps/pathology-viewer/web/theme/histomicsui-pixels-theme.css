@@ -40,8 +40,9 @@ a:hover { color: var(--px-text); }
 /* ---------- side panels ---------- */
 .h-panel-group-left, .h-panel-group-right, .s-panel-group, .h-control-panel-container {
   background: var(--px-surface) !important;
-  border-right: 1px solid var(--px-border);
 }
+.h-panel-group-left { border-right: 1px solid var(--px-border); }
+.h-panel-group-right { border-left: 1px solid var(--px-border); }
 .s-panel, .s-panel-content { background: transparent !important; color: var(--px-text); }
 .s-panel-title-container, .s-panel-title, .h-panel-title {
   color: var(--px-text) !important;
@@ -106,3 +107,53 @@ input[type="range"] { accent-color: var(--px-highlight); background: transparent
 /* ---------- overlays on the slide ---------- */
 .geojs-scale-widget-bar { stroke: var(--px-text) !important; }
 .geojs-scale-widget-text { fill: var(--px-text) !important; }
+
+/* ---------- slide lists (Open image… dialog, folder browser) ---------- */
+.g-item-list, .li-item-list, .g-folder-list, .g-hierarchy-widget, .g-hierarchy-breadcrumb-bar {
+  background: var(--px-surface) !important;
+  color: var(--px-text) !important;
+}
+.g-item-list-entry, .g-folder-list-entry {
+  background: var(--px-surface) !important;
+  border-bottom: 1px solid var(--px-border) !important;
+  color: var(--px-text) !important;
+}
+.g-item-list-entry:hover, .g-folder-list-entry:hover { background: var(--px-surface-input) !important; }
+.g-item-list-entry.g-selected { background: var(--px-primary-strong) !important; }
+.g-item-list-entry a, .g-folder-list-entry a { color: var(--px-highlight) !important; }
+.g-item-list-entry .li-item-list-cell, .g-item-list-entry .g-item-size { color: var(--px-text-muted) !important; }
+/* Uniform thumbnail box: the image fits inside it (aspect preserved), never overflows into the name */
+.large_image_thumbnail {
+  width: 120px !important;
+  height: 90px !important;
+  display: flex !important;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: var(--px-bg);
+  border: 1px solid var(--px-border-strong);
+  border-radius: var(--px-radius-sm);
+}
+.large_image_thumbnail img {
+  max-width: 100% !important;
+  max-height: 100% !important;
+  width: auto !important;
+  height: auto !important;
+  object-fit: contain;
+}
+.li-column-image-thumbnail { width: 130px; flex: 0 0 130px; }
+/* more specific than upstream's `.g-item-list li.g-selected` / breadcrumb bar rules */
+#g-dialog-container .g-item-list li.g-item-list-entry.g-selected,
+.g-hierarchy-widget .g-item-list li.g-item-list-entry.g-selected {
+  background: var(--px-primary-strong) !important;
+  border-left: 3px solid var(--px-highlight) !important;
+}
+#g-dialog-container .g-hierarchy-breadcrumb-bar,
+#g-dialog-container .g-hierarchy-actions-header,
+#g-dialog-container .g-hierarchy-widget-header {
+  background: var(--px-surface-raised) !important;
+  color: var(--px-text) !important;
+  border-color: var(--px-border-strong) !important;
+}
+#g-dialog-container .g-hierarchy-breadcrumb-bar .breadcrumb { background: transparent !important; }
+#g-dialog-container .g-hierarchy-breadcrumb-bar .breadcrumb > .active { color: var(--px-text) !important; }

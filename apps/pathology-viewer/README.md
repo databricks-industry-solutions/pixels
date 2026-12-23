@@ -36,7 +36,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 mkdir -p slides && curl -sSL -o slides/CMU-1-Small-Region.svs \
   https://openslide.cs.cmu.edu/download/openslide-testdata/Aperio/CMU-1-Small-Region.svs
 .venv/bin/uvicorn app:app --port 8765 --reload
-curl -s http://127.0.0.1:8765/api/v1/spike/slides     # -> item id
+curl -s http://127.0.0.1:8765/api/pathology/v1/spike/slides     # -> item id
 open "http://127.0.0.1:8765/#?image=<item id>"
 ```
 

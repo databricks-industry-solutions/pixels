@@ -36,6 +36,17 @@ Environment variables (set in ``app.yml``)::
                                     unset, those routes are not registered
                                     and the gateway behaves as before.
 
+    # ── Pathology viewer (optional) ──────────────────────────────────────────
+    PATHOLOGY_ENABLED               "true" exposes the Girder-shaped routes the
+                                    HistomicsUI-based pathology viewer calls,
+                                    under /api/pathology/v1 (404 otherwise).
+    PATHOLOGY_MANIFEST_TABLE        Tile manifest written by WSITiler
+                                    (default <catalog>.<schema>.wsi_pyramids,
+                                    from DATABRICKS_PIXELS_TABLE)
+    PATHOLOGY_CATALOG_TABLE         WSI catalog (default ...wsi_object_catalog)
+    PATHOLOGY_MANIFEST_TTL_S        Per-user slide manifest cache TTL (300)
+    PATHOLOGY_TILE_CACHE_MB         In-memory tile byte cache size (512)
+
     # ── In-memory caches ────────────────────────────────────────────────────
     PIXELS_BOT_CACHE_MAX_ENTRIES    Max BOT (frame-offset) cache entries
                                     (default: 100 000).
@@ -623,6 +634,17 @@ def get_nifti_fetch(
     id: str = Query(..., description="Overlay id returned by /nifti/related"),
 ):
     return nifti_fetch(request, study, series, id)
+
+
+# ── Pathology (whole-slide imaging) ─────────────────────────────────────
+#
+# Optional: Girder-shaped routes for the HistomicsUI-based pathology viewer, mounted at
+# /api/pathology/v1 and gated by PATHOLOGY_ENABLED (404 otherwise). Slide tiles are
+# byte-range reads of pre-built pyramidal TIFFs (see utils/handlers/_pathology.py).
+
+from utils.routes_pathology import router as pathology_router  # noqa: E402
+
+app.include_router(pathology_router)
 
 
 # ── Auxiliary ────────────────────────────────────────────────────────────

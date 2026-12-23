@@ -1,0 +1,5 @@
+databricks-pixels
+fastapi==0.115.12
+databricks-sdk==0.88.0
+httpx[http2]==0.28.1
+hypercorn[h2]==0.17.3

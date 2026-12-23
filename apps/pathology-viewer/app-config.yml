@@ -1,0 +1,15 @@
+command:
+  - "hypercorn"
+  - "app:app"
+
+env:
+  # ── Required ────────────────────────────────────────────────────────────────
+  - name: "DICOMWEB_GATEWAY_URL"
+    value: "{DICOMWEB_GATEWAY_URL}"
+  # Volume folder of the viewer build; the app downloads <dir>.tar.gz and extracts it
+  - name: "PATHOLOGY_VIEWER_STATIC_DIR"
+    value: "{PATHOLOGY_VIEWER_VOLUME_PATH}"
+
+  # ── Logging ─────────────────────────────────────────────────────────────────
+  - name: "DB_PIXELS_LOG_LEVEL"
+    value: "INFO"

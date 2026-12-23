@@ -6,6 +6,10 @@ env:
     value: "{PIXELS_TABLE}"
   - name: "NIFTI_SEGMENTATION_TABLE"
     value: "{NIFTI_SEGMENTATION_TABLE}"
+  # Pathology viewer routes (/api/pathology/v1); tables default to wsi_pyramids /
+  # wsi_object_catalog next to DATABRICKS_PIXELS_TABLE.
+  - name: "PATHOLOGY_ENABLED"
+    value: "{PATHOLOGY_ENABLED}"
 
   # ── Authentication ──────────────────────────────────────────────────────────
   - name: "DICOMWEB_USE_USER_AUTH"

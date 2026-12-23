@@ -9,7 +9,7 @@ import json, math, sys, time, urllib.request
 import numpy as np, openslide
 
 slide = openslide.OpenSlide(sys.argv[1]); item_id = sys.argv[2]
-api = "http://127.0.0.1:8765/api/v1"
+api = "http://127.0.0.1:8765/api/pathology/v1"
 w, h = slide.dimensions
 img = np.asarray(slide.read_region((0, 0), 0, (w, h)).convert("RGB")).astype(np.int16)
 r, g, b = img[..., 0], img[..., 1], img[..., 2]

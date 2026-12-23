@@ -40,6 +40,8 @@ resources:
           default: ${var.lakebase_instance_name}
         - name: nifti_segmentation_table
           default: ${var.nifti_segmentation_table}
+        - name: pathology_enabled
+          default: ${var.pathology_enabled}
 
       tasks:
         # ── Initialize UC schema, volume, empty table ──────────────
@@ -146,6 +148,17 @@ resources:
           min_retry_interval_millis: 30000
           environment_key: serverless
 
+        # ── Pathology viewer (optional; no-op unless pathology_enabled=true) ──
+        - task_key: deploy_pathology_viewer
+          notebook_task:
+            notebook_path: ../install/deploy-pathology-viewer.ipynb
+            source: WORKSPACE
+          depends_on:
+            - task_key: deploy_gateway
+          max_retries: 1
+          min_retry_interval_millis: 30000
+          environment_key: serverless
+
         # ── Grant Lakebase + UC permissions ────────────────────────
         - task_key: deploy_grants
           notebook_task:
@@ -185,6 +198,7 @@ resources:
             source: WORKSPACE
           depends_on:
             - task_key: deploy_viewer
+            - task_key: deploy_pathology_viewer
             - task_key: genie_space
             - task_key: stow_processor
           max_retries: 0

@@ -39,6 +39,9 @@ variables:
   nifti_segmentation_table:
     description: "UC Delta table for NIfTI segmentation overlay metadata. Leave empty to disable the /nifti/related and /nifti/fetch gateway routes."
     default: "${var.catalog}.${var.schema}.nifti_segmentations"
+  pathology_enabled:
+    description: "Enable the pathology (whole-slide imaging) viewer routes on the gateway (/api/pathology/v1). Requires tiled slides (WSITiler -> wsi_pyramids)."
+    default: "false"
   vlm_image_analysis:
     description: "Foundation model for VLM image analysis"
     default: "databricks-claude-sonnet-4-6"
@@ -62,6 +65,7 @@ sync:
     - dist/*.whl
     - dist/vista3d.tar.gz
     - dist/ohif.tar.gz
+    - dist/pathology-viewer.tar.gz
     - dist/Pixels Object Catalog dashboard.lvdash.json
   exclude:
     - images/*.gif

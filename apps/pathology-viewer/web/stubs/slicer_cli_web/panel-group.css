@@ -1,0 +1,18 @@
+/*
+ * Panel-group layout normally supplied by the real slicer_cli_web plugin's stylesheet.
+ * HistomicsUI's own styles don't position the panel groups, so without this the side
+ * panels sit UNDER the slide (the map is absolutely positioned with z-indexed layers)
+ * and the image paints over panel titles whenever the slide extends beneath them.
+ * Left group = analysis panels (stubbed, usually empty); right group = overview, zoom,
+ * metadata, annotations.
+ */
+.h-image-body .h-panel-group-left,
+.h-image-body .h-panel-group-right {
+  position: absolute;
+  top: 52px;
+  max-height: calc(100vh - 52px);
+  z-index: 990;
+}
+.h-image-body .h-panel-group-left { left: 0; }
+.h-image-body .h-panel-group-right { right: 0; }
+.h-image-body .h-panel-group-left:not(:has(.s-panel)) { display: none; }

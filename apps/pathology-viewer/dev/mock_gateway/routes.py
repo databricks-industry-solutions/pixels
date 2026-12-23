@@ -272,12 +272,37 @@ STORE = Path(__file__).resolve().parent / ".data" / "annotations.json"
 _lock = threading.Lock()
 
 
+_cache = {"mtime": None, "db": {}}
+
+
 def _load() -> dict:
-    return _json.loads(STORE.read_text()) if STORE.exists() else {}
+    """Load the JSON store, cached by mtime (large model-output annotations are ~100 MB)."""
+    if not STORE.exists():
+        return {}
+    mtime = STORE.stat().st_mtime_ns
+    if _cache["mtime"] != mtime:
+        _cache["db"], _cache["mtime"] = _json.loads(STORE.read_text()), mtime
+    return _cache["db"]
 
 
 def _save(db: dict) -> None:
-    STORE.write_text(_json.dumps(db, indent=1))
+    STORE.write_text(_json.dumps(db, separators=(",", ":")))
+    _cache["db"], _cache["mtime"] = db, STORE.stat().st_mtime_ns
+
+
+# Region-indexed elements per annotation version (stand-in for the bbox-indexed element table)
+from element_index import ElementIndex, bounding_box, encode_centroid_response  # noqa: E402
+
+_indexes: dict = {}
+
+
+def _index(a: dict) -> ElementIndex:
+    key = (a["_id"], a["_version"])
+    if key not in _indexes:
+        for k in [k for k in _indexes if k[0] == a["_id"]]:
+            del _indexes[k]
+        _indexes[key] = ElementIndex.build(a["annotation"].get("elements", []))
+    return _indexes[key]
 
 
 def _new_id() -> str:
@@ -295,7 +320,8 @@ def _ensure_ids(elements: list) -> list:
 
 
 def _points(el: dict) -> int:
-    return len(el.get("points") or []) or (1 if el.get("center") else 0)
+    """'details' of one element, as large_image counts them (points, 4 for shapes, 1 for points)."""
+    return bounding_box(el)[4]
 
 
 def _public_doc(a: dict, with_elements: bool) -> dict:
@@ -309,7 +335,7 @@ def _public_doc(a: dict, with_elements: bool) -> dict:
         "_version": a["_version"],
         "_active": a.get("_active", True),
         "_elementCount": len(els),
-        "_detailsCount": sum(_points(e) for e in els),
+        "_detailsCount": int(_index(a).details.sum()) if els else 0,
         "_accessLevel": 2,
         "access": {"users": [{"id": USER["_id"], "level": 2, "flags": []}], "groups": []},
         "public": False,
@@ -385,9 +411,23 @@ def annotation_counts(items: str = ""):
 
 
 @router.get("/annotation/{annot_id}")
-def get_annotation(annot_id: str):
-    # Region / maxDetails / centroids params ignored: spike returns all elements.
-    return _public_doc(_get(_load(), annot_id), True)
+def get_annotation(annot_id: str, request: Request):
+    """large_image semantics: region (left/right/top/bottom), sort by size, maxDetails budget,
+    minElements floor; centroids=true returns the compact binary form."""
+    a = _get(_load(), annot_id)
+    params = dict(request.query_params)
+    ix = _index(a)
+    centroids = params.get("centroids", "").lower() == "true"
+    idx, info = ix.query(params, centroids=centroids)
+    doc = _public_doc(a, False)
+    if centroids:
+        payload = encode_centroid_response(doc, ix.centroid_records(idx), info)
+        return Response(payload, media_type="application/octet-stream")
+    doc["annotation"]["elements"] = [ix.elements[i] for i in idx]
+    doc["_elementQuery"] = info
+    # Serialize directly: FastAPI's jsonable_encoder walks every element dict and is
+    # the bottleneck for ~60k-element responses.
+    return Response(_json.dumps(doc, separators=(",", ":")), media_type="application/json")
 
 
 @router.put("/annotation/{annot_id}")

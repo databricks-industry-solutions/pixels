@@ -69,3 +69,29 @@ All HistomicsUI-side versions are pinned exactly; upgrades are deliberate (`apps
 2. Logo: Databricks logo, a Pixels mark, or text only?
 3. Light mode: not planned (both viewers are dark; dark is standard for diagnostic viewing) — confirm.
 4. Annotation default colours: HistomicsUI's default draw style is black lines; switch to `--px-cat-1` (or the highlight colour) so new annotations are visible on dark-stained tissue?
+
+## 8. Viability checks
+
+### 8.1 Large annotation sets — PASS (2026-12-23, dev mock gateway, MacBook Chrome)
+300,000 synthetic nuclei (8-point polygons, 3 classes, 2.4M points) as one annotation on CMU-1.ndpi
+(51,200 × 38,144 px, 0.46 µm/px). Mock implements large_image's protocol (`dev/mock_gateway/element_index.py`):
+bbox-indexed elements, region queries, size-sorted `maxDetails` budget, binary centroids.
+
+| Step | Request | Time | Transfer | Drawn |
+|---|---|---|---|---|
+| Open slide, show annotations | centroids (binary) | 0.5 s | 6.1 MB gz (8.4 MB) | 300,000 dots in 0.87 s |
+| … then outlines for the view | region, `maxDetails=500k` | 0.67 s | 4.4 MB gz (22 MB) | 62,500 outlines at 2.0 s |
+| Zoom to ~13× on dense tissue | region | 0.27 s | 1.2 MB | 17,074 outlines |
+| Zoom to 40× | region | 0.07 s | 0.14 MB | ~400 outlines |
+
+- Panning stays ~110–120 fps at every zoom level; 0 console errors.
+- **Backend contract this implies for the real store** (Lakebase/Delta element table): one row per element with
+  `lowx, lowy, highx, highy, size, details` columns + an index on the bbox; queries filter by bbox overlap, sort by
+  size desc, stop at the details budget, and return the total `count`. Centroid responses are 28 bytes/element.
+- Serialize outline responses directly (framework JSON encoders were 5× slower) and gzip them (5× smaller).
+- **Risk to manage:** browser heap reaches ~0.8–1.0 GB once ~60k full outlines are loaded at low zoom. Options:
+  lower the client's `maxDetails` budget when zoomed out (outlines are sub-pixel there anyway), or cap at the
+  server. Tune with real model output before release.
+- Found and fixed during this check: the stubbed `slicer_cli_web` had dropped the panel-group positioning CSS, so the
+  slide painted over the side panels; restored in `web/stubs/slicer_cli_web/panel-group.css`. Add a zoomed-in
+  large-slide state to the visual baselines.

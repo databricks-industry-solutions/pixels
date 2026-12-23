@@ -30,6 +30,12 @@ build:
 		tar czf dist/ohif.tar.gz -C apps/dicom-web ohif; \
 		echo "Created dist/ohif.tar.gz ($$(du -sh dist/ohif.tar.gz | cut -f1))"; \
 	fi
+	@if [ -f apps/pathology-viewer/web/public/static/built/hui.js ]; then \
+		tar czf dist/pathology-viewer.tar.gz -C apps/pathology-viewer/web/public index.html static; \
+		echo "Created dist/pathology-viewer.tar.gz ($$(du -sh dist/pathology-viewer.tar.gz | cut -f1))"; \
+	else \
+		echo "Pathology viewer not built (cd apps/pathology-viewer/web && npm ci && npm run fetch && npm run build) - skipping"; \
+	fi
 	@if [ -d models/monai ]; then \
 		tar czf dist/vista3d.tar.gz --exclude='model' --exclude='assets' --exclude='artifacts/vista3d' \
 			-s ',^monai/,vista3d/,' -s ',^monai$$,vista3d,' -C models monai; \

@@ -19,7 +19,7 @@ or, when working from a checkout of this repo, add its ``src/`` folder to ``sys.
     if SRC_PATH not in sys.path:
         sys.path.insert(0, SRC_PATH)
 
-    from dbx.pixels.wsi import WSICatalog, WSIMetaExtractor, WSIVLMPhiDetector, wsi_to_image
+    from dbx.pixels.wsi import WSICatalog, WSIMetaExtractor, WSIVLMPhiDetector, WSITiler, wsi_to_image
 
 See the Whole Slide Imaging wiki page (``wiki/Whole-Slide-Imaging.md``) for the guide.
 """
@@ -37,6 +37,7 @@ from dbx.pixels.wsi.wsi_phi_tags import (
     classify_tags,
     scrub_image_description,
 )
+from dbx.pixels.wsi.wsi_tiler import WSITiler, build_pyramid_tiff, slide_id_for
 from dbx.pixels.wsi.wsi_utils import (
     wsi_detect_format,
     wsi_get_properties,
@@ -49,6 +50,10 @@ __all__ = [
     "WSICatalog",
     "WSIMetaExtractor",
     "WSIVLMPhiDetector",
+    "WSITiler",
+    # Pyramids (viewer tiles)
+    "build_pyramid_tiff",
+    "slide_id_for",
     # Utils
     "wsi_to_image",
     "wsi_detect_format",
